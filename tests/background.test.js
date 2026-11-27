@@ -20,6 +20,7 @@ const createEvent = () => {
 
 const createHarness = (tabs, fetchImpl) => {
     const storage = {};
+    const traceLogs = [];
     const storageChanged = createEvent();
     const message = createEvent();
     const onUpdated = createEvent();
@@ -57,10 +58,23 @@ const createHarness = (tabs, fetchImpl) => {
             }
         }
     };
-    runInNewContext(source, { browser, fetch: fetchImpl, URL, console, Date, Math, Map, Set });
+    runInNewContext(source, {
+        browser,
+        fetch: fetchImpl,
+        URL,
+        console: {
+            info: (...args) => traceLogs.push(args),
+            error: (...args) => traceLogs.push(args)
+        },
+        Date,
+        Math,
+        Map,
+        Set
+    });
 
     return {
         storage,
+        traceLogs,
         setStorage: values => browser.storage.local.set(values),
         updateTab: (...args) => Promise.all(onUpdated.emit(...args)),
         install: () => onInstalled.emit(),
@@ -96,10 +110,22 @@ const snapshotMessage = (liveMatchId, tabId) => ({
     type: "LIVE_MATCH_SNAPSHOT",
     liveMatchId,
     sessionId: `session-${tabId}`,
+    capturedAt: new Date().toISOString(),
+    requestStartedAt: new Date(Date.now() - 50).toISOString(),
+    sourcePath: `/streaming/match-id/${liveMatchId}`,
     snapshot: {
         statsPayload: { header: {}, boxscore: [] },
         pbpPayload: { playByPlay: [] }
     }
+});
+
+const scoreMessage = (liveMatchId, score, tabId) => ({
+    type: "LIVE_MATCH_SCORE",
+    liveMatchId,
+    sessionId: `session-${tabId}`,
+    localScore: score.local,
+    visitorScore: score.visitor,
+    observedAt: new Date().toISOString()
 });
 
 test("serializes the same match across tabs and keeps other tabs queued when one is canceled", async () => {
@@ -112,9 +138,16 @@ test("serializes the same match across tabs and keeps other tabs queued when one
     }));
     const key1 = "liveImport:1:302113";
     const key2 = "liveImport:2:302113";
+    const previousActivity = Array.from({ length: 15 }, (_, index) => ({
+        at: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
+        message: `previous log ${index}`
+    }));
     await harness.setStorage({
         [key1]: activeState(1, "302113", { categoria: "A" }),
-        [key2]: activeState(2, "302113", { categoria: "B" })
+        [key2]: {
+            ...activeState(2, "302113", { categoria: "B" }),
+            activityLog: previousActivity
+        }
     });
 
     const tab1 = { id: 1, url: "https://www.basquetcatala.cat/directe/302113" };
@@ -133,13 +166,42 @@ test("serializes the same match across tabs and keeps other tabs queued when one
     assert.equal(requests[1].body.metadata.categoria, "B");
     assert.equal(requests[0].url, "https://scrapertosupabase.onrender.com/api/federation/live-import");
     assert.equal(requests[1].url, requests[0].url);
+    const apiStartedTrace = harness.traceLogs.find(([message]) =>
+        message.includes("API POST started: match=302113")
+    );
+    assert.ok(apiStartedTrace);
+    assert.match(apiStartedTrace[0], /captureToSend=\d+ms/);
 
-    requests[1].resolve({ ok: true, json: async () => ({ ok: true }) });
+    requests[1].resolve({
+        ok: true,
+        json: async () => ({
+            ok: true,
+            result: {
+                statsDiagnostics: {
+                    sourceBoxscorePlayers: 3,
+                    normalizedPlayers: 3,
+                    numericPlayerStatRecords: 2,
+                    normalizedPlayerStatRecords: 6,
+                    playerStatsRowsSentToRpc: 2
+                }
+            }
+        })
+    });
     await waitFor(() => harness.storage[key2].status === "active");
+    const apiCompletedTrace = harness.traceLogs.find(([message]) =>
+        message.includes("API POST completed: match=302113")
+    );
+    assert.ok(apiCompletedTrace);
+    assert.match(apiCompletedTrace[0], /duration=\d+ms/);
     assert.equal(harness.storage[key1].active, false);
     assert.equal(harness.storage[key2].active, true);
-    assert.ok(harness.storage[key2].activityLog.some(entry => /Enviando/.test(entry.message)));
-    assert.ok(harness.storage[key2].activityLog.some(entry => /correctamente/.test(entry.message)));
+    assert.ok(harness.storage[key2].activityLog.some(entry => /POST API iniciado/.test(entry.message)));
+    assert.ok(harness.storage[key2].activityLog.some(entry => /POST API correcto/.test(entry.message)));
+    assert.ok(harness.storage[key2].activityLog.some(entry =>
+        /Diagnóstico API: boxscore 3; normalizados 3 jugadores; estadísticas numéricas 2\/6; filas enviadas a RPC 2/.test(entry.message)
+    ));
+    assert.equal(harness.storage[key2].activityLog.length, 17);
+    assert.equal(harness.storage[key2].activityLog[0].message, "previous log 0");
 });
 
 test("submits different matches concurrently from separate tabs", async () => {
@@ -173,6 +235,78 @@ test("submits different matches concurrently from separate tabs", async () => {
         harness.storage["liveImport:3:3003"].status === "active"
         && harness.storage["liveImport:4:4004"].status === "active"
     );
+});
+
+test("queues SSE score updates behind the first full snapshot for the match", async () => {
+    const requests = [];
+    const tab = { id: 5, url: "https://www.basquetcatala.cat/directe/5050" };
+    const harness = createHarness([tab], (url, init) => new Promise(resolve => {
+        requests.push({ url, body: JSON.parse(init.body), resolve });
+    }));
+    await harness.setStorage({
+        "liveImport:5:5050": activeState(5, "5050", { categoria: "A" })
+    });
+
+    await harness.sendMessage(scoreMessage("5050", { local: 63, visitor: 34 }, 5), tab);
+    assert.equal(requests.length, 0);
+
+    await harness.sendMessage(snapshotMessage("5050", 5), tab);
+    await waitFor(() => requests.length === 1);
+    assert.equal(requests[0].url, "https://scrapertosupabase.onrender.com/api/federation/live-import");
+    requests[0].resolve({ ok: true, json: async () => ({ ok: true }) });
+
+    await waitFor(() => requests.length === 2);
+    assert.equal(requests[1].url, "https://scrapertosupabase.onrender.com/api/federation/live-score");
+    assert.deepEqual(requests[1].body, {
+        liveMatchId: "5050",
+        localScore: 63,
+        visitorScore: 34,
+        observedAt: requests[1].body.observedAt,
+        sourceUrl: tab.url
+    });
+    requests[1].resolve({ ok: true, json: async () => ({ ok: true }) });
+    await waitFor(() => harness.storage["liveImport:5:5050"].status === "active");
+    assert.ok(harness.storage["liveImport:5:5050"].activityLog.some(entry =>
+        /^POST API marcador correcto: 63-34 \(\d+ ms\)\.$/.test(entry.message)
+    ));
+});
+
+test("reports status and content type when the live-score API returns non-JSON", async () => {
+    const calls = [];
+    const tab = { id: 6, url: "https://www.basquetcatala.cat/directe/6060" };
+    const harness = createHarness([tab], async url => {
+        calls.push(url);
+        if (url.endsWith("/live-import")) {
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: () => "application/json" },
+                text: async () => JSON.stringify({ ok: true })
+            };
+        }
+        return {
+            ok: false,
+            status: 404,
+            headers: { get: () => "text/html" },
+            text: async () => "<!doctype html><title>Not Found</title>"
+        };
+    });
+    await harness.setStorage({
+        "liveImport:6:6060": activeState(6, "6060", { categoria: "A" })
+    });
+
+    await harness.sendMessage(scoreMessage("6060", { local: 75, visitor: 36 }, 6), tab);
+    await harness.sendMessage(snapshotMessage("6060", 6), tab);
+    await waitFor(() => harness.storage["liveImport:6:6060"].status === "failed");
+
+    assert.deepEqual(calls, [
+        "https://scrapertosupabase.onrender.com/api/federation/live-import",
+        "https://scrapertosupabase.onrender.com/api/federation/live-score"
+    ]);
+    assert.ok(harness.storage["liveImport:6:6060"].activityLog.some(entry =>
+        entry.message.includes("HTTP 404 (text/html)")
+    ));
+    assert.doesNotMatch(harness.storage["liveImport:6:6060"].error, /JSON\.parse/);
 });
 
 test("stops only the session whose tab navigates away from its direct match", async () => {

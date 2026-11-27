@@ -23,6 +23,18 @@
 - [x] 2.14 Prevent an older full snapshot from overwriting scoreboard data received from a newer SSE event.
 - [x] 2.15 Log the page-native request start/response alongside SSE and API activity.
 - [x] 2.16 Match the SSE registration route observed in Firefox network traces, including its `/streaming/` prefix, with regression coverage.
+- [x] 2.17 Inspect the current React streaming client and add incremental capture of its XHR-backed EventSourcePolyfill SSE transport.
+- [x] 2.18 Submit SSE payloads immediately only when they contain complete statistics and play-by-play data.
+- [x] 2.19 Add a dedicated API operation to persist SSE score changes without replacing the complete match snapshot.
+- [x] 2.20 Queue score-only updates behind the initial full import and serialize all writes for the same match.
+- [x] 2.21 Detect XHR/fetch SSE streams independently of fixed routes, observe same-origin scoreboard frames, persist context-verified DOM scores, and prevent stale snapshots from rolling back that score.
+- [x] 2.22 Parse nested, encoded, and score-only SSE payloads without requiring a teams array; log safe structural diagnostics when no score is recognized.
+- [x] 2.23 Submit a complete cached snapshot to bootstrap the API import even when it predates SSE, preserving the latest score and then flushing queued score updates.
+- [x] 2.24 Report HTTP status and content type when the API returns a non-JSON response, without exposing its body.
+- [x] 2.25 Use a shared player-stat mapper for SSE and full snapshots so names, points and fouls reflect the captured accumulated fields.
+- [x] 2.26 Log safe player/stat counts at snapshot capture and after the API response for browser-based diagnosis.
+- [x] 2.27 Log bounded boxscore/player field names and types when no numeric stats are detected, without payload values.
+- [x] 2.28 Continue searching nested SSE payloads and add regression coverage for player names, points, and fouls in wrapped events.
 
 ## 3. Verify and package
 
@@ -37,3 +49,22 @@
 - [x] 3.9 Build a clean XPI containing native page-refresh timing diagnostics.
 - [x] 3.10 Build a clean XPI matching the SSE registration route from the Firefox traces.
 - [x] 3.11 Use the dedicated `/api/federation/live-import` route and preserve the original federation import endpoint for the Scraper extension.
+- [x] 3.12 Add millisecond traces for the original SSE marker event, extension render, and live API POST start/completion, with regression tests.
+- [x] 3.13 Bump the extension version and build a clean XPI with synchronization traces for Firefox Android testing.
+- [x] 3.14 Observe the original scoreboard DOM as an SSE fallback and prevent older snapshots from reverting a newer DOM score.
+- [x] 3.15 Bump the extension version and build a clean XPI with the original DOM scoreboard fallback for Firefox Android testing.
+- [x] 3.16 Broaden DOM score recognition and expose SSE registration/event status and DOM-detection diagnostics in the activity log.
+- [x] 3.17 Bump the extension version and build a clean XPI with expanded live-score diagnostics.
+- [x] 3.18 Preserve the complete activity history and make it scrollable without interrupting users reading earlier entries.
+- [x] 3.19 Bump the extension version and build a clean XPI with complete scrollable activity history.
+- [x] 3.20 Capture the matching SSE event based on its match-specific name rather than a fixed registration URL.
+- [x] 3.21 Bump the extension version and build a clean XPI with route-independent SSE event capture.
+- [x] 3.22 Bump the extension version and build a clean XPI that captures the current React XHR-backed SSE transport.
+- [x] 3.23 Bump the extension version and build a clean XPI that sends immediate API score updates.
+- [x] 3.24 Bump the extension version and build a clean XPI with route-independent SSE detection and context-verified DOM score submission.
+- [x] 3.25 Bump the extension version and build a clean XPI with expanded SSE score parsing and safe payload diagnostics.
+- [x] 3.26 Bump the extension version and build a clean XPI that bootstraps the API from a complete snapshot captured before the latest SSE score.
+- [x] 3.27 Bump the extension version and build a clean XPI with actionable diagnostics for non-JSON API responses.
+- [x] 3.28 Bump the extension version and build a clean XPI with corrected player names, points, and fouls from SSE data.
+- [x] 3.29 Bump the extension version and build a clean XPI with live-import player-stat diagnostics.
+- [x] 3.30 Bump the extension version and build a clean XPI with safe boxscore structure diagnostics.

@@ -8,6 +8,7 @@ const source = readFileSync(new URL("../src/content/data.js", import.meta.url), 
 test("updates the scoreboard from SSE without starting a duplicate snapshot request", () => {
     const listeners = new Map();
     const messages = [];
+    const sentMessages = [];
     const renderedScores = [];
     const window = {
         location: {
@@ -31,14 +32,20 @@ test("updates the scoreboard from SSE without starting a duplicate snapshot requ
         documentElement: { appendChild() {} }
     };
     const browser = {
-        runtime: { getURL: path => `moz-extension://test/${path}` },
+        runtime: {
+            getURL: path => `moz-extension://test/${path}`,
+            sendMessage(message) {
+                sentMessages.push(message);
+                return Promise.resolve({ ok: true });
+            }
+        },
         storage: {
             onChanged: { addListener() {} }
         }
     };
 
     runInNewContext(
-        `${source}\nimportSettings = { active: true };`,
+        `${source}\nimportSettings = { active: true, sessionId: "session-1" };`,
         {
             window,
             browser,
@@ -71,6 +78,411 @@ test("updates the scoreboard from SSE without starting a duplicate snapshot requ
     assert.equal(renderedScores.length, 2);
     assert.deepEqual(renderedScores[0].slice(1, 4), [21, "Visitante", 17]);
     assert.equal(messages.some(message => message.type === "GET_PAYLOADS"), false);
+    const scoreUpdates = sentMessages.filter(message => message.type === "LIVE_MATCH_SCORE");
+    assert.equal(scoreUpdates.length, 1);
+    assert.equal(scoreUpdates[0].sessionId, "session-1");
+    assert.equal(scoreUpdates[0].localScore, 21);
+    assert.equal(scoreUpdates[0].visitorScore, 17);
+});
+
+test("maps player names, points and fouls from a nested SSE payload", () => {
+    const listeners = new Map();
+    const renderedScores = [];
+    const window = {
+        location: {
+            origin: "https://www.basquetcatala.cat",
+            pathname: "/estadistica/directe/302113"
+        },
+        addEventListener(type, listener) {
+            listeners.set(type, listener);
+        },
+        postMessage() {}
+    };
+    const browser = {
+        runtime: {
+            sendMessage() {
+                return Promise.resolve({ ok: true });
+            }
+        },
+        storage: {
+            onChanged: { addListener() {} }
+        }
+    };
+
+    runInNewContext(
+        `${source}\nimportSettings = { active: false };`,
+        {
+            window,
+            browser,
+            console,
+            injectScoreboard: (...args) => renderedScores.push(args),
+            triggerScoreBlink() {}
+        }
+    );
+    listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            type: "STREAM_EVENT",
+            data: JSON.stringify({
+                payload: JSON.stringify({
+                    teams: [
+                        {
+                            name: "Local",
+                            periods: [{ score: 42 }],
+                            players: [{
+                                dorsal: "7",
+                                name: "PLAYER LOCAL",
+                                accumulated: { pts: 12, fc: 3 }
+                            }]
+                        },
+                        {
+                            name: "Visitante",
+                            periods: [{ score: 38 }],
+                            players: [{
+                                dorsal: "9",
+                                name: "PLAYER VISITOR",
+                                accumulated: { pts: 15, fc: 2 }
+                            }]
+                        }
+                    ]
+                })
+            })
+        }
+    });
+
+    assert.deepEqual(
+        JSON.parse(JSON.stringify(renderedScores[0].slice(4))),
+        [
+            [{ dorsal: "7", name: "PLAYER LOCAL", points: 12, fouls: 3 }],
+            [{ dorsal: "9", name: "PLAYER VISITOR", points: 15, fouls: 2 }]
+        ]
+    );
+});
+
+test("applies a parsed SSE score without a teams array and rejects an older replay", async () => {
+    const listeners = new Map();
+    const sentMessages = [];
+    const renderedScores = [];
+    const window = {
+        location: {
+            origin: "https://www.basquetcatala.cat",
+            pathname: "/estadistica/directe/302113"
+        },
+        addEventListener(type, listener) {
+            listeners.set(type, listener);
+        },
+        postMessage() {}
+    };
+    const browser = {
+        runtime: {
+            sendMessage(message) {
+                sentMessages.push(message);
+                return Promise.resolve({ ok: true });
+            }
+        },
+        storage: {
+            local: {
+                async get(key) {
+                    return { [key]: { active: true, activityLog: [] } };
+                },
+                async set() {}
+            },
+            onChanged: { addListener() {} }
+        }
+    };
+
+    runInNewContext(
+        `${source}\nsettingsKey = "live-import:1:302113"; importSettings = { active: true, sessionId: "session-1" };`,
+        {
+            window,
+            browser,
+            console,
+            injectScoreboard: (...args) => renderedScores.push(args),
+            triggerScoreBlink() {}
+        }
+    );
+    const deliver = data => listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: { channel: "__matchonline_federation_capture__", ...data }
+    });
+    deliver({
+        type: "PAYLOADS",
+        payloads: {
+            statsPayload: {
+                header: {
+                    localTeam: { name: "Local" },
+                    visitorTeam: { name: "Visitante" },
+                    score: { local: 91, visitor: 69 }
+                },
+                boxscore: []
+            },
+            pbpPayload: { playByPlay: [] }
+        }
+    });
+    deliver({
+        type: "STREAM_EVENT",
+        data: JSON.stringify({ data: { score: { local: 94, visitor: 74 } } }),
+        score: "94-74",
+        receivedAt: new Date().toISOString()
+    });
+    deliver({
+        type: "STREAM_EVENT",
+        data: JSON.stringify({ teams: [
+            { periods: [{ score: 88 }] },
+            { periods: [{ score: 66 }] }
+        ] }),
+        score: "88-66",
+        receivedAt: "2026-11-19T20:00:00.000Z"
+    });
+    await new Promise(resolve => setImmediate(resolve));
+
+    const scoreUpdates = sentMessages.filter(message => message.type === "LIVE_MATCH_SCORE");
+    assert.equal(scoreUpdates.length, 1);
+    assert.deepEqual([scoreUpdates[0].localScore, scoreUpdates[0].visitorScore], [94, 74]);
+    assert.deepEqual(renderedScores.at(-1).slice(1, 4), [94, "Visitante", 74]);
+});
+
+test("sends a DOM-detected score to the API only when both teams are identified", async () => {
+    const listeners = new Map();
+    const sentMessages = [];
+    const window = {
+        location: {
+            origin: "https://www.basquetcatala.cat",
+            pathname: "/estadistica/directe/302113"
+        },
+        addEventListener(type, listener) {
+            listeners.set(type, listener);
+        },
+        postMessage() {}
+    };
+    const browser = {
+        runtime: {
+            sendMessage(message) {
+                sentMessages.push(message);
+                return Promise.resolve({ ok: true });
+            }
+        },
+        storage: {
+            local: {
+                async get(key) {
+                    return { [key]: { active: true, activityLog: [] } };
+                },
+                async set() {}
+            },
+            onChanged: { addListener() {} }
+        }
+    };
+
+    runInNewContext(
+        `${source}\nsettingsKey = "live-import:1:302113"; importSettings = { active: true, sessionId: "session-1" };`,
+        {
+            window,
+            browser,
+            console,
+            injectScoreboard() {},
+            triggerScoreBlink() {}
+        }
+    );
+    const deliver = data => listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            type: "DOM_SCORE",
+            detectedAt: new Date().toISOString(),
+            ...data
+        }
+    });
+
+    deliver({ localScore: 73, visitorScore: 56, hasTeamContext: false });
+    deliver({ localScore: 73, visitorScore: 56, hasTeamContext: true });
+    deliver({ localScore: 73, visitorScore: 56, hasTeamContext: true });
+    deliver({ localScore: 74, visitorScore: 56, hasTeamContext: false });
+    await new Promise(resolve => setImmediate(resolve));
+
+    const scoreUpdates = sentMessages.filter(message => message.type === "LIVE_MATCH_SCORE");
+    assert.equal(scoreUpdates.length, 1);
+    assert.equal(scoreUpdates[0].localScore, 73);
+    assert.equal(scoreUpdates[0].visitorScore, 56);
+});
+
+test("keeps a verified live score when a later HTTP snapshot contains an older score", async () => {
+    const listeners = new Map();
+    const sentMessages = [];
+    const renderedScores = [];
+    const window = {
+        location: {
+            origin: "https://www.basquetcatala.cat",
+            pathname: "/estadistica/directe/302113"
+        },
+        addEventListener(type, listener) {
+            listeners.set(type, listener);
+        },
+        postMessage() {}
+    };
+    const browser = {
+        runtime: {
+            sendMessage(message) {
+                sentMessages.push(message);
+                return Promise.resolve({ ok: true });
+            }
+        },
+        storage: {
+            local: {
+                async get(key) {
+                    return { [key]: { active: true, activityLog: [] } };
+                },
+                async set() {}
+            },
+            onChanged: { addListener() {} }
+        }
+    };
+
+    runInNewContext(
+        `${source}\nsettingsKey = "live-import:1:302113"; importSettings = { active: true, sessionId: "session-1" };`,
+        {
+            window,
+            browser,
+            console,
+            injectScoreboard: (...args) => renderedScores.push(args),
+            triggerScoreBlink() {}
+        }
+    );
+    listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            type: "DOM_SCORE",
+            localScore: 73,
+            visitorScore: 56,
+            hasTeamContext: true,
+            detectedAt: "2026-11-19T20:00:00.000Z"
+        }
+    });
+    listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            type: "PAYLOADS",
+            fresh: true,
+            requestStartedAt: "2026-11-19T20:00:01.000Z",
+            capturedAt: "2026-11-19T20:00:02.000Z",
+            payloads: {
+                statsPayload: {
+                    header: {
+                        localTeam: { name: "Local" },
+                        visitorTeam: { name: "Visitante" },
+                        score: { local: 63, visitor: 55 }
+                    },
+                    boxscore: []
+                },
+                pbpPayload: { playByPlay: [] }
+            }
+        }
+    });
+
+    await new Promise(resolve => setImmediate(resolve));
+    const snapshotRequest = sentMessages.find(message => message.type === "LIVE_MATCH_SNAPSHOT");
+    assert.ok(snapshotRequest);
+    assert.deepEqual(
+        [snapshotRequest.snapshot.statsPayload.header.score.local, snapshotRequest.snapshot.statsPayload.header.score.visitor],
+        [73, 56]
+    );
+    assert.deepEqual(renderedScores.at(-1).slice(1, 4), [73, "Visitante", 56]);
+});
+
+test("submits a complete cached snapshot after SSE and preserves the newer score", async () => {
+    const listeners = new Map();
+    const sentMessages = [];
+    const window = {
+        location: {
+            origin: "https://www.basquetcatala.cat",
+            pathname: "/estadistica/directe/302113"
+        },
+        addEventListener(type, listener) {
+            listeners.set(type, listener);
+        },
+        postMessage() {}
+    };
+    const browser = {
+        runtime: {
+            sendMessage(message) {
+                sentMessages.push(message);
+                return Promise.resolve({ ok: true });
+            }
+        },
+        storage: {
+            local: {
+                async get(key) {
+                    return { [key]: { active: true, sessionId: "session-1", activityLog: [] } };
+                },
+                async set() {}
+            },
+            onChanged: { addListener() {} }
+        }
+    };
+
+    runInNewContext(
+        `${source}\nsettingsKey = "live-import:1:302113"; importSettings = { active: true, sessionId: "session-1" };`,
+        {
+            window,
+            browser,
+            console,
+            injectScoreboard() {},
+            triggerScoreBlink() {}
+        }
+    );
+    const receivedAt = new Date().toISOString();
+    const requestStartedAt = new Date(Date.now() - 2000).toISOString();
+    listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            type: "STREAM_EVENT",
+            receivedAt,
+            score: "78-63",
+            data: JSON.stringify({ score: { local: 78, visitor: 63 } })
+        }
+    });
+    listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            type: "PAYLOADS",
+            fresh: false,
+            requestStartedAt,
+            capturedAt: new Date(Date.parse(requestStartedAt) + 1000).toISOString(),
+            payloads: {
+                statsPayload: {
+                    header: {
+                        localTeam: { name: "Local" },
+                        visitorTeam: { name: "Visitante" },
+                        score: { local: 77, visitor: 61 }
+                    },
+                    boxscore: []
+                },
+                pbpPayload: { playByPlay: [] }
+            }
+        }
+    });
+
+    await new Promise(resolve => setImmediate(resolve));
+    const snapshotRequest = sentMessages.find(message => message.type === "LIVE_MATCH_SNAPSHOT");
+    assert.ok(snapshotRequest, "a complete cached snapshot should bootstrap the API import");
+    assert.deepEqual(
+        [
+            snapshotRequest.snapshot.statsPayload.header.score.local,
+            snapshotRequest.snapshot.statsPayload.header.score.visitor
+        ],
+        [78, 63]
+    );
 });
 
 test("enqueues a complete captured snapshot during an active import", async () => {
@@ -94,6 +506,12 @@ test("enqueues a complete captured snapshot during an active import", async () =
             }
         },
         storage: {
+            local: {
+                async get(key) {
+                    return { [key]: { active: true, activityLog: [] } };
+                },
+                async set() {}
+            },
             onChanged: { addListener() {} }
         }
     };
@@ -152,7 +570,11 @@ test("does not let a stale full snapshot overwrite a newer SSE scoreboard", () =
         postMessage() {}
     };
     const browser = {
-        runtime: {},
+        runtime: {
+            sendMessage() {
+                return Promise.resolve({ ok: true });
+            }
+        },
         storage: {
             onChanged: { addListener() {} }
         }
@@ -175,6 +597,7 @@ test("does not let a stale full snapshot overwrite a newer SSE scoreboard", () =
         data: {
             channel: "__matchonline_federation_capture__",
             type: "STREAM_EVENT",
+            receivedAt: new Date().toISOString(),
             data: JSON.stringify({
                 teams: [
                     { name: "Local", periods: [{ score: 21 }], players: [] },
@@ -206,10 +629,166 @@ test("does not let a stale full snapshot overwrite a newer SSE scoreboard", () =
     assert.deepEqual(renderedScores[0].slice(1, 4), [21, "Visitante", 17]);
 });
 
+test("updates from the original DOM score and rejects an older snapshot", () => {
+    const listeners = new Map();
+    const renderedScores = [];
+    const window = {
+        location: {
+            origin: "https://www.basquetcatala.cat",
+            pathname: "/estadistica/directe/302113"
+        },
+        addEventListener(type, listener) {
+            listeners.set(type, listener);
+        },
+        postMessage() {}
+    };
+    const browser = {
+        runtime: {
+            sendMessage() {
+                return Promise.resolve({ ok: true });
+            }
+        },
+        storage: {
+            onChanged: { addListener() {} }
+        }
+    };
+    runInNewContext(
+        `${source}\nimportSettings = { active: false };`,
+        {
+            window,
+            browser,
+            console,
+            injectScoreboard: (...args) => renderedScores.push(args),
+            triggerScoreBlink() {}
+        }
+    );
+
+    const initialRequestAt = new Date(Date.now() - 1000).toISOString();
+    const initialStats = {
+        header: {
+            localTeam: { name: "Local" },
+            visitorTeam: { name: "Visitante" },
+            score: { local: 23, visitor: 4 }
+        },
+        boxscore: []
+    };
+    const deliver = data => listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            ...data
+        }
+    });
+
+    deliver({
+        type: "PAYLOADS",
+        payloads: { statsPayload: initialStats },
+        requestStartedAt: initialRequestAt
+    });
+    deliver({
+        type: "DOM_SCORE",
+        localScore: 24,
+        visitorScore: 4,
+        detectedAt: new Date().toISOString()
+    });
+    deliver({
+        type: "PAYLOADS",
+        payloads: {
+            statsPayload: {
+                ...initialStats,
+                header: {
+                    ...initialStats.header,
+                    score: { local: 23, visitor: 4 }
+                }
+            }
+        },
+        requestStartedAt: initialRequestAt
+    });
+
+    assert.equal(renderedScores.length, 2);
+    assert.deepEqual(renderedScores[0].slice(1, 4), [23, "Visitante", 4]);
+    assert.deepEqual(renderedScores[1].slice(1, 4), [24, "Visitante", 4]);
+});
+
+test("uses a newer original DOM score when the first snapshot arrives late", () => {
+    const listeners = new Map();
+    const renderedScores = [];
+    const window = {
+        location: {
+            origin: "https://www.basquetcatala.cat",
+            pathname: "/estadistica/directe/302113"
+        },
+        addEventListener(type, listener) {
+            listeners.set(type, listener);
+        },
+        postMessage() {}
+    };
+    const browser = {
+        runtime: {
+            sendMessage() {
+                return Promise.resolve({ ok: true });
+            }
+        },
+        storage: {
+            onChanged: { addListener() {} }
+        }
+    };
+    runInNewContext(
+        `${source}\nimportSettings = { active: false };`,
+        {
+            window,
+            browser,
+            console,
+            injectScoreboard: (...args) => renderedScores.push(args),
+            triggerScoreBlink() {}
+        }
+    );
+
+    const oldRequestAt = new Date(Date.now() - 1000).toISOString();
+    listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            type: "DOM_SCORE",
+            localScore: 24,
+            visitorScore: 4,
+            detectedAt: new Date().toISOString()
+        }
+    });
+    listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            type: "PAYLOADS",
+            requestStartedAt: oldRequestAt,
+            payloads: {
+                statsPayload: {
+                    header: {
+                        localTeam: { name: "Local" },
+                        visitorTeam: { name: "Visitante" },
+                        score: { local: 23, visitor: 4 }
+                    },
+                    boxscore: []
+                }
+            }
+        }
+    });
+
+    assert.equal(renderedScores.length, 1);
+    assert.deepEqual(renderedScores[0].slice(1, 4), [24, "Visitante", 4]);
+});
+
 test("logs the SSE score while waiting for the page's native refresh", async () => {
     const listeners = new Map();
     const messages = [];
-    let storedSettings = { active: true, activityLog: [] };
+    const previousActivity = Array.from({ length: 12 }, (_, index) => ({
+        at: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
+        message: `previous log ${index}`
+    }));
+    let storedSettings = { active: true, activityLog: previousActivity };
     const window = {
         location: {
             origin: "https://www.basquetcatala.cat",
@@ -223,7 +802,11 @@ test("logs the SSE score while waiting for the page's native refresh", async () 
         }
     };
     const browser = {
-        runtime: {},
+        runtime: {
+            sendMessage() {
+                return Promise.resolve({ ok: true });
+            }
+        },
         storage: {
             local: {
                 async get(key) {
@@ -261,10 +844,106 @@ test("logs the SSE score while waiting for the page's native refresh", async () 
             })
         }
     });
+    listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            type: "STREAM_HOOK_STATUS",
+            observed: true,
+            sourceUrl: "https://streaming.optimalwayconsulting.com/streaming/register/fcbq-302113/nonce",
+            eventsReceived: 3,
+            lastEventAt: new Date().toISOString(),
+            lastScore: "21-17"
+        }
+    });
 
     await new Promise(resolve => setImmediate(resolve));
-    assert.match(storedSettings.activityLog[0].message, /Evento SSE recibido: 21-17/);
+    assert.ok(storedSettings.activityLog.some(entry =>
+        /Marcador original actualizado \(SSE\): 21-17/.test(entry.message)
+    ));
+    assert.equal(storedSettings.activityLog.length, 15);
+    assert.equal(storedSettings.activityLog[0].message, "previous log 0");
+    assert.ok(storedSettings.activityLog.some(entry => /SSE observado:/.test(entry.message)));
     assert.equal(messages.some(message => message.type === "GET_PAYLOADS"), false);
+});
+
+test("records original-marker receipt and extension-render timestamps", async () => {
+    const listeners = new Map();
+    const traceLogs = [];
+    let storedSettings = { active: true, activityLog: [] };
+    const window = {
+        location: {
+            origin: "https://www.basquetcatala.cat",
+            pathname: "/estadistica/directe/302113"
+        },
+        addEventListener(type, listener) {
+            listeners.set(type, listener);
+        },
+        postMessage() {}
+    };
+    const browser = {
+        runtime: {
+            sendMessage() {
+                return Promise.resolve({ ok: true });
+            }
+        },
+        storage: {
+            local: {
+                async get(key) {
+                    return { [key]: storedSettings };
+                },
+                async set(values) {
+                    storedSettings = values["live-import:1:302113"];
+                }
+            },
+            onChanged: { addListener() {} }
+        }
+    };
+    const receivedAt = new Date(Date.now() - 40).toISOString();
+
+    runInNewContext(
+        `${source}\nsettingsKey = "live-import:1:302113"; importSettings = { active: true, sessionId: "session-1" };`,
+        {
+            window,
+            browser,
+            console: {
+                info: (...args) => traceLogs.push(args),
+                log() {},
+                error() {}
+            },
+            injectScoreboard() {},
+            triggerScoreBlink() {}
+        }
+    );
+    listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            type: "STREAM_EVENT",
+            receivedAt,
+            data: JSON.stringify({
+                teams: [
+                    { name: "Local", periods: [{ score: 32 }], players: [] },
+                    { name: "Visitante", periods: [{ score: 32 }], players: [] }
+                ]
+            })
+        }
+    });
+
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(traceLogs.some(([message]) =>
+        message.includes("Extension scoreboard updated: 32-32")
+    ));
+    const originalUpdate = storedSettings.activityLog.find(entry =>
+        entry.message.startsWith("Marcador original actualizado (SSE): 32-32")
+    );
+    const extensionUpdate = storedSettings.activityLog.find(entry =>
+        entry.message.startsWith("Marcador de la extensión actualizado (SSE): 32-32")
+    );
+    assert.equal(originalUpdate.at, receivedAt);
+    assert.ok(Date.parse(extensionUpdate.at) >= Date.parse(receivedAt));
 });
 
 test("logs when the page starts and completes its native data refresh", async () => {
@@ -336,7 +1015,20 @@ test("logs when the page starts and completes its native data refresh", async ()
                         visitorTeam: { name: "Visitante" },
                         score: { local: 21, visitor: 17 }
                     },
-                    boxscore: []
+                    boxscore: [{
+                        period: 0,
+                        local: {
+                            players: [
+                                { uuid: "local-1", name: "Local One", dorsal: "1", accumulated: { pts: 4 } },
+                                { uuid: "local-2", name: "Local Two", dorsal: "2" }
+                            ]
+                        },
+                        visitor: {
+                            players: [
+                                { uuid: "visitor-1", name: "Visitor One", dorsal: "3", data: { personal: 1 } }
+                            ]
+                        }
+                    }]
                 },
                 pbpPayload: { playByPlay: [] }
             },
@@ -350,5 +1042,16 @@ test("logs when the page starts and completes its native data refresh", async ()
     const activityMessages = storedSettings.activityLog.map(entry => entry.message);
     assert.ok(activityMessages.includes("La web inicia actualización: /291286."));
     assert.ok(activityMessages.includes("Datos recibidos de la web: /291286."));
+    assert.ok(activityMessages.includes(
+        "Snapshot capturado: 1 periodos; 3 jugadores boxscore, 2 con estadísticas numéricas; 0 eventos PBP."
+    ));
+    const boxscoreStructure = activityMessages.find(message =>
+        message.startsWith("Estructura boxscore (claves/tipos, sin valores):")
+    );
+    assert.ok(boxscoreStructure);
+    assert.match(boxscoreStructure, /players\[0\]=\{uuid:string,name:string,dorsal:string,accumulated:object\}/);
+    assert.match(boxscoreStructure, /players\[0\]\.accumulated=\{pts:number\}/);
+    assert.match(boxscoreStructure, /visitor\.players\[0\]=\{uuid:string,name:string,dorsal:string,data:object\}/);
+    assert.equal(boxscoreStructure.includes("Local One"), false);
     assert.equal(sentMessages.some(message => message.type === "LIVE_MATCH_SNAPSHOT"), true);
 });

@@ -22,6 +22,20 @@ const createHarness = (fetchImpl, beforeHook) => {
   const postedMessages = [];
   const eventSources = [];
   const requests = [];
+  const traceLogs = [];
+  const domObservers = [];
+  const hookConsole = {
+    info: (...args) => traceLogs.push(args),
+    error() {}
+  };
+  class MockMutationObserver {
+    constructor(callback) {
+      this.callback = callback;
+      domObservers.push(this);
+    }
+
+    observe() {}
+  }
   class MockEventSource {
     constructor(url) {
       this.url = url;
@@ -57,6 +71,22 @@ const createHarness = (fetchImpl, beforeHook) => {
     },
     fetch: fetchImpl,
     EventSource: MockEventSource,
+    MutationObserver: MockMutationObserver,
+    TextDecoder,
+    requestAnimationFrame(callback) {
+      callback();
+    },
+    setTimeout(callback) {
+      callback();
+    },
+    getComputedStyle(element) {
+      return element.computedStyle ?? {
+        display: 'block',
+        visibility: 'visible',
+        opacity: '1',
+        fontSize: '32px'
+      };
+    },
     addEventListener(type, listener) {
       const callbacks = listeners.get(type) ?? [];
       callbacks.push(listener);
@@ -66,12 +96,19 @@ const createHarness = (fetchImpl, beforeHook) => {
       postedMessages.push(message);
     }
   };
+  window.document ??= {
+    body: null,
+    querySelectorAll() {
+      return [];
+    }
+  };
   class XMLHttpRequest {
     constructor() {
       this.listeners = new Map();
       this.responseType = 'json';
       this.response = null;
       this.responseText = '';
+      this.readyState = 0;
       requests.push(this);
     }
 
@@ -84,6 +121,7 @@ const createHarness = (fetchImpl, beforeHook) => {
     open(method, url) {
       this.method = method;
       this.url = url;
+      this.readyState = 1;
     }
 
     setRequestHeader() {}
@@ -95,17 +133,31 @@ const createHarness = (fetchImpl, beforeHook) => {
     complete(value) {
       this.response = value;
       this.responseText = JSON.stringify(value);
+      this.readyState = 4;
+      for (const listener of this.listeners.get('readystatechange') ?? []) listener.call(this);
       for (const listener of this.listeners.get('load') ?? []) listener.call(this);
+    }
+
+    progress(responseText) {
+      this.responseText = responseText;
+      this.readyState = 3;
+      for (const listener of this.listeners.get('progress') ?? []) listener.call(this);
+      for (const listener of this.listeners.get('readystatechange') ?? []) listener.call(this);
     }
   }
 
   const beforeHookState = beforeHook?.(window);
-  runInNewContext(source, { window, XMLHttpRequest, URL });
+  runInNewContext(source, { window, XMLHttpRequest, URL, console: hookConsole });
 
   return {
     ...beforeHookState,
     postedMessages,
+    traceLogs,
     requests,
+    document: window.document,
+    notifyDomMutation() {
+      for (const observer of domObservers) observer.callback([]);
+    },
     pageFetch: (...args) => window.fetch(...args),
     openEventSource: url => new window.EventSource(url),
     openXhr(method, url) {
@@ -141,6 +193,9 @@ test('forwards page SSE events from a connection created before the hook', () =>
   const forwarded = harness.postedMessages.filter(message => message.type === 'STREAM_EVENT');
   assert.equal(harness.eventSources.length, 1);
   assert.deepEqual(forwarded.map(message => message.data), ['{"teams":[]}']);
+  const status = harness.postedMessages.find(message => message.type === 'STREAM_HOOK_STATUS');
+  assert.equal(status.observed, true);
+  assert.match(status.sourceUrl, /fcbq-302113/);
 });
 
 test('forwards only the direct match event from the page EventSource', () => {
@@ -153,13 +208,131 @@ test('forwards only the direct match event from the page EventSource', () => {
   );
 
   pageStream.addEventListener('fcbq-302113', () => {});
-  unrelatedStream.addEventListener('fcbq-302113', () => {});
+  unrelatedStream.addEventListener('fcbq-999999', () => {});
   pageStream.emit('fcbq-302113', '{"teams":[]}');
-  unrelatedStream.emit('fcbq-302113', '{"teams":[]}');
+  unrelatedStream.emit('fcbq-999999', '{"teams":[]}');
 
   const forwarded = harness.postedMessages.filter(message => message.type === 'STREAM_EVENT');
   assert.equal(harness.eventSources.length, 2);
   assert.deepEqual(forwarded.map(message => message.data), ['{"teams":[]}']);
+});
+
+test('captures the matching event name even when the stream route changes', () => {
+  const harness = createHarness(async () => {});
+  const pageStream = harness.openEventSource(
+    'https://streaming.optimalwayconsulting.com/live-updates?match=302113'
+  );
+  pageStream.addEventListener('fcbq-302113', () => {});
+  pageStream.emit('fcbq-302113', '{"teams":[]}');
+
+  const forwarded = harness.postedMessages.filter(message => message.type === 'STREAM_EVENT');
+  const status = harness.postedMessages.find(message => message.type === 'STREAM_HOOK_STATUS');
+  assert.equal(forwarded.length, 1);
+  assert.equal(status.observed, true);
+  assert.equal(status.sourceUrl, 'https://streaming.optimalwayconsulting.com/live-updates?match=302113');
+});
+
+test('captures chunked SSE events from the page EventSourcePolyfill XHR transport', () => {
+  const harness = createHarness(async () => {});
+  const request = harness.openXhr(
+    'GET',
+    'https://streaming.optimalwayconsulting.com/streaming/register/client-abc/fcbq-302113'
+  );
+  request.send();
+  const event = `event: fcbq-302113\r\ndata: ${JSON.stringify({
+    teams: [
+      { periods: [{ score: 63 }], players: [] },
+      { periods: [{ score: 34 }], players: [] }
+    ],
+    statsPayload: {
+      header: {
+        date: '2026-11-19T20:00:00Z',
+        localTeam: { name: 'Local' },
+        visitorTeam: { name: 'Visitor' },
+        score: { local: 63, visitor: 34 }
+      },
+      boxscore: []
+    },
+    pbpPayload: { playByPlay: [] }
+  })}\r\n\r\n`;
+
+  request.progress(event.slice(0, 40));
+  assert.equal(harness.postedMessages.filter(message => message.type === 'STREAM_EVENT').length, 0);
+  request.progress(event);
+
+  const forwarded = harness.postedMessages.filter(message => message.type === 'STREAM_EVENT');
+  const status = harness.postedMessages.find(message => message.type === 'STREAM_HOOK_STATUS');
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].score, '63-34');
+  assert.equal(status.observed, true);
+  assert.equal(status.transport, 'XMLHttpRequest EventSourcePolyfill');
+  assert.equal(status.sourceUrl, request.url);
+  const completeSnapshot = harness.postedMessages.find(message =>
+    message.type === 'PAYLOADS' && message.fresh
+  );
+  assert.equal(completeSnapshot.payloads.statsPayload.header.score.local, 63);
+  assert.equal(completeSnapshot.payloads.pbpPayload.playByPlay.length, 0);
+});
+
+test('captures an XHR SSE stream by its Accept header when its URL has changed', () => {
+  const harness = createHarness(async () => {});
+  const request = harness.openXhr('GET', 'https://live-cdn.example/match-events');
+  request.setRequestHeader('Accept', 'text/event-stream');
+  request.send();
+  request.progress(`event: fcbq-302113\ndata: ${JSON.stringify({
+    teams: [{ periods: [{ score: 73 }] }, { periods: [{ score: 56 }] }]
+  })}\n\n`);
+
+  const forwarded = harness.postedMessages.filter(message => message.type === 'STREAM_EVENT');
+  const status = harness.postedMessages.find(message => message.type === 'STREAM_HOOK_STATUS');
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].score, '73-56');
+  assert.equal(status.transport, 'XMLHttpRequest EventSourcePolyfill');
+  assert.equal(status.sourceUrl, request.url);
+});
+
+test('captures a fetch-based SSE stream from its response content type', async () => {
+  let controller;
+  const response = new Response(new ReadableStream({
+    start(value) {
+      controller = value;
+    }
+  }), {
+    headers: { 'content-type': 'text/event-stream' }
+  });
+  const harness = createHarness(async () => response);
+
+  await harness.pageFetch('https://live-cdn.example/match-events');
+  controller.enqueue(new TextEncoder().encode(
+    `event: fcbq-302113\ndata: ${JSON.stringify({
+      teams: [{ periods: [{ score: 73 }] }, { periods: [{ score: 56 }] }]
+    })}\n\n`
+  ));
+  controller.close();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const forwarded = harness.postedMessages.filter(message => message.type === 'STREAM_EVENT');
+  const status = harness.postedMessages.find(message => message.type === 'STREAM_HOOK_STATUS');
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].score, '73-56');
+  assert.equal(status.transport, 'Fetch EventSourcePolyfill');
+});
+
+test('does not turn a partial SSE update into an API snapshot', () => {
+  const harness = createHarness(async () => {});
+  const request = harness.openXhr(
+    'GET',
+    'https://streaming.optimalwayconsulting.com/streaming/register/client-abc/fcbq-302113'
+  );
+  request.send();
+  request.progress(`event: fcbq-302113\ndata: ${JSON.stringify({
+    teams: [{ periods: [{ score: 63 }] }, { periods: [{ score: 34 }] }]
+  })}\n\n`);
+
+  assert.equal(harness.postedMessages.filter(message =>
+    message.type === 'PAYLOADS' && message.fresh
+  ).length, 0);
+  assert.equal(harness.postedMessages.filter(message => message.type === 'STREAM_EVENT').length, 1);
 });
 
 test('forwards the matching event before the page can stop immediate propagation', () => {
@@ -178,6 +351,242 @@ test('forwards the matching event before the page can stop immediate propagation
   const forwarded = harness.postedMessages.filter(message => message.type === 'STREAM_EVENT');
   assert.equal(pageListenerCalled, true);
   assert.deepEqual(forwarded.map(message => message.data), ['{"teams":[]}']);
+});
+
+test('timestamps the original SSE marker event and traces its score', () => {
+  const harness = createHarness(async () => {});
+  const pageStream = harness.openEventSource(
+    'https://streaming.optimalwayconsulting.com/streaming/register/fcbq-302113/nonce'
+  );
+  pageStream.addEventListener('fcbq-302113', () => {});
+  pageStream.emit('fcbq-302113', JSON.stringify({
+    teams: [
+      { periods: [{ score: 16 }, { score: 16 }], players: [] },
+      { periods: [{ score: 18 }, { score: 14 }], players: [] }
+    ]
+  }));
+
+  const forwarded = harness.postedMessages.find(message => message.type === 'STREAM_EVENT');
+  assert.equal(forwarded.score, '32-32');
+  assert.ok(Number.isFinite(Date.parse(forwarded.receivedAt)));
+  assert.ok(harness.traceLogs.some(([message]) =>
+    message.includes('Original marker SSE changed: 32-32')
+  ));
+});
+
+test('extracts a score from a nested and double-encoded SSE payload', () => {
+  const harness = createHarness(async () => {});
+  const pageStream = harness.openEventSource(
+    'https://streaming.optimalwayconsulting.com/live-updates'
+  );
+  pageStream.addEventListener('fcbq-302113', () => {});
+  pageStream.emit('fcbq-302113', JSON.stringify(JSON.stringify({
+    data: {
+      statsPayload: {
+        header: {
+          score: { local: 94, visitor: 74 }
+        }
+      }
+    }
+  })));
+
+  const forwarded = harness.postedMessages.find(message => message.type === 'STREAM_EVENT');
+  assert.equal(forwarded.score, '94-74');
+  assert.equal(forwarded.scoreDiagnostic, null);
+});
+
+test('extracts score-only SSE formats without requiring a teams array', () => {
+  const cases = [
+    { payload: '94 – 74', expected: '94-74' },
+    { payload: JSON.stringify({ data: { score: '93-73' } }), expected: '93-73' },
+    { payload: JSON.stringify({ result: { score: [92, 72] } }), expected: '92-72' },
+    {
+      payload: JSON.stringify({ match: { homePoints: 91, awayPoints: 71 } }),
+      expected: '91-71'
+    },
+    {
+      payload: JSON.stringify({
+        teams: [
+          { periods: { first: { score: 40 }, second: { score: 51 } } },
+          { periods: { first: { score: 35 }, second: { score: 36 } } }
+        ]
+      }),
+      expected: '91-71'
+    }
+  ];
+
+  for (const { payload, expected } of cases) {
+    const harness = createHarness(async () => {});
+    const pageStream = harness.openEventSource(
+      'https://streaming.optimalwayconsulting.com/live-updates'
+    );
+    pageStream.addEventListener('fcbq-302113', () => {});
+    pageStream.emit('fcbq-302113', payload);
+
+    const forwarded = harness.postedMessages.find(message => message.type === 'STREAM_EVENT');
+    assert.equal(forwarded.score, expected);
+    assert.equal(forwarded.scoreDiagnostic, null);
+  }
+});
+
+test('reports SSE payload keys without exposing values when no score is recognized', () => {
+  const harness = createHarness(async () => {});
+  const pageStream = harness.openEventSource(
+    'https://streaming.optimalwayconsulting.com/live-updates'
+  );
+  pageStream.addEventListener('fcbq-302113', () => {});
+  pageStream.emit('fcbq-302113', JSON.stringify({
+    update: { period: 4, points: 3 },
+    type: 'play'
+  }));
+
+  const forwarded = harness.postedMessages.find(message => message.type === 'STREAM_EVENT');
+  assert.equal(forwarded.score, null);
+  assert.match(forwarded.scoreDiagnostic, /\$=\{update,type\}/);
+  assert.match(forwarded.scoreDiagnostic, /\$\.update=\{period,points\}/);
+  assert.doesNotMatch(forwarded.scoreDiagnostic, /points:3/);
+});
+
+test('detects an original scoreboard change from page DOM mutations', () => {
+  const harness = createHarness(async () => {});
+  const scoreElement = {
+    id: '',
+    textContent: '23 – 4',
+    children: [{ textContent: '23' }, { textContent: '–' }, { textContent: '4' }],
+    parentElement: null,
+    computedStyle: {
+      display: 'block',
+      visibility: 'visible',
+      opacity: '1',
+      fontSize: '32px'
+    },
+    getClientRects: () => [{}]
+  };
+  scoreElement.ownerDocument = harness.document;
+  const region = {
+    parentElement: null,
+    get textContent() {
+      return `Local ${scoreElement.textContent} Visitante`;
+    }
+  };
+  const body = {
+    parentElement: null,
+    get textContent() {
+      return region.textContent;
+    }
+  };
+  scoreElement.parentElement = region;
+  region.parentElement = body;
+  harness.document.body = body;
+  harness.document.querySelectorAll = selector => selector === 'iframe' ? [] : [scoreElement];
+
+  const snapshot = {
+    header: {
+      localTeam: { name: 'CB Canet' },
+      visitorTeam: { name: 'Centelles Sots25 Femení' }
+    },
+    boxscore: [],
+    playByPlay: []
+  };
+  const request = harness.openXhr(
+    'GET',
+    'https://streaming.optimalwayconsulting.com/streaming/match-id/302113'
+  );
+  request.send();
+  request.complete(snapshot);
+  scoreElement.textContent = '24 – 4';
+  harness.notifyDomMutation();
+
+  const domUpdates = harness.postedMessages.filter(message => message.type === 'DOM_SCORE');
+  assert.deepEqual(domUpdates.map(({ localScore, visitorScore }) => [localScore, visitorScore]), [
+    [23, 4],
+    [24, 4]
+  ]);
+  assert.ok(Number.isFinite(Date.parse(domUpdates[1].detectedAt)));
+  assert.ok(harness.traceLogs.some(([message]) =>
+    message.includes('Original marker DOM changed: 24-4')
+  ));
+});
+
+test('reports when no visible original scoreboard candidate can be identified', () => {
+  const harness = createHarness(async () => {});
+  const request = harness.openXhr(
+    'GET',
+    'https://streaming.optimalwayconsulting.com/streaming/match-id/302113'
+  );
+  request.send();
+  request.complete(completeSnapshot);
+
+  assert.ok(harness.postedMessages.some(message =>
+    message.type === 'DOM_SCORE_DIAGNOSTIC'
+        && message.message.includes('No se encontró un marcador visible')
+  ));
+});
+
+test('finds the visible scoreboard inside a same-origin frame and adds team context', () => {
+  const harness = createHarness(async () => {});
+  const scoreElement = {
+    id: '',
+    textContent: '73 – 56',
+    children: [{ textContent: '73' }, { textContent: '–' }, { textContent: '56' }],
+    parentElement: null,
+    getClientRects: () => [{}]
+  };
+  const region = {
+    parentElement: null,
+    get textContent() {
+      return `Local ${scoreElement.textContent} Visitante`;
+    }
+  };
+  const frameDocument = {
+    body: {},
+    location: { href: 'https://www.basquetcatala.cat/live-widget' },
+    defaultView: { getComputedStyle: () => ({
+      display: 'block',
+      visibility: 'visible',
+      opacity: '1',
+      fontSize: '32px'
+    }) },
+    querySelectorAll(selector) {
+      return selector === 'iframe' ? [] : [scoreElement];
+    }
+  };
+  scoreElement.ownerDocument = frameDocument;
+  scoreElement.parentElement = region;
+  region.parentElement = frameDocument.body;
+  const frameListeners = new Map();
+  const frame = {
+    contentDocument: frameDocument,
+    addEventListener(type, listener) {
+      frameListeners.set(type, listener);
+    }
+  };
+  harness.document.body = {};
+  harness.document.querySelectorAll = selector => selector === 'iframe' ? [frame] : [];
+
+  const request = harness.openXhr(
+    'GET',
+    'https://streaming.optimalwayconsulting.com/streaming/match-id/302113'
+  );
+  request.send();
+  request.complete({
+    header: {
+      localTeam: { name: 'Local' },
+      visitorTeam: { name: 'Visitante' },
+      score: { local: 63, visitor: 55 }
+    },
+    boxscore: [],
+    playByPlay: []
+  });
+
+  const domUpdates = harness.postedMessages.filter(message => message.type === 'DOM_SCORE');
+  assert.ok(domUpdates.some(message =>
+    message.localScore === 73
+    && message.visitorScore === 56
+    && message.hasTeamContext
+    && message.sourceUrl === frameDocument.location.href
+  ));
+  assert.equal(typeof frameListeners.get('load'), 'function');
 });
 
 test('also forwards the legacy SSE registration path', () => {

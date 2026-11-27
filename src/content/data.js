@@ -4,8 +4,13 @@ let previousScores = { local: null, visit: null };
 let importSettings = null;
 let lastSnapshotSignature = null;
 let lastStreamSignature = null;
+let lastStreamScoreSignature = null;
 let streamHookError = null;
 let lastStreamUpdateAt = null;
+let lastOriginalMarker = null;
+let lastScoreboardData = null;
+let lastDomScoreSubmittedSignature = null;
+let lastBoxscoreStructureSignature = null;
 let captureActivityQueue = Promise.resolve();
 
 function extractMatchId() {
@@ -13,89 +18,375 @@ function extractMatchId() {
     return match?.[1] ?? null;
 }
 
-const liveMatchId = extractMatchId();
-let settingsKey = null;
+function getBoxscoreDiagnosticCounts(statsPayload) {
+    const players = new Map();
+    const isNumeric = value => typeof value === "number"
+        ? Number.isFinite(value)
+        : typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value));
+    const numericStatValues = player => [
+        player?.accumulated?.pts,
+        player?.accumulated?.t2m,
+        player?.accumulated?.t2a,
+        player?.accumulated?.t3m,
+        player?.accumulated?.t3a,
+        player?.accumulated?.ftm,
+        player?.accumulated?.fta,
+        player?.accumulated?.fgm,
+        player?.accumulated?.fga,
+        player?.accumulated?.fc,
+        player?.computed?.seconds,
+        player?.data?.score,
+        player?.data?.personal,
+        player?.stats?.points,
+        player?.stats?.fouls,
+        player?.points,
+        player?.score,
+        player?.fouls,
+        player?.personalFouls
+    ].some(isNumeric);
 
-function processMatchData(rawJson) {
-    if (!rawJson || !rawJson.teams || rawJson.teams.length < 2) {
-        console.error("Error: Datos de equipos no encontrados en el JSON del stream.");
-        return;
+    for (const entry of statsPayload.boxscore) {
+        for (const side of ["local", "visitor"]) {
+            const roster = entry?.[side]?.players;
+            if (!Array.isArray(roster)) continue;
+            roster.forEach((player, index) => {
+                const uuid = typeof player?.uuid === "string" ? player.uuid.trim() : "";
+                const name = typeof player?.name === "string" ? player.name.trim() : "";
+                const dorsal = player?.dorsal === undefined || player?.dorsal === null
+                    ? ""
+                    : String(player.dorsal);
+                const key = uuid || `${side}:${name}:${dorsal || index}`;
+                players.set(key, Boolean(players.get(key) || numericStatValues(player)));
+            });
+        }
     }
 
-    const localTeam = rawJson.teams[0];
-    const visitTeam = rawJson.teams[1];
-    const finalLocalScore = Array.isArray(localTeam.periods)
-        ? localTeam.periods.reduce((total, period) => total + (Number(period.score) || 0), 0)
-        : 0;
-    const finalVisitScore = Array.isArray(visitTeam.periods)
-        ? visitTeam.periods.reduce((total, period) => total + (Number(period.score) || 0), 0)
-        : 0;
+    return {
+        players: players.size,
+        playersWithNumericStats: [...players.values()].filter(Boolean).length
+    };
+}
 
-    const mapPlayerData = player => ({
-        dorsal: player.dorsal || "",
-        name: player.name || "Desconocido",
-        points: player.data ? (player.data.score || 0) : 0,
-        fouls: player.data ? (player.data.personal || 0) : 0
+function describeBoxscoreStructure(statsPayload) {
+    const firstPeriod = statsPayload.boxscore[0];
+    const shapes = [];
+    const describe = (path, value) => {
+        if (!value || typeof value !== "object" || shapes.length >= 14) return;
+        const fields = Object.entries(value).slice(0, 12).map(([key, fieldValue]) => {
+            const type = Array.isArray(fieldValue) ? "array" : fieldValue === null ? "null" : typeof fieldValue;
+            return `${key}:${type}`;
+        });
+        shapes.push(`${path}={${fields.join(",")}}`);
+    };
+
+    describe("boxscore[0]", firstPeriod);
+    const samplePlayers = [];
+    for (const side of ["local", "visitor"]) {
+        const team = firstPeriod?.[side];
+        describe(`boxscore[0].${side}`, team);
+        const player = Array.isArray(team?.players) ? team.players[0] : null;
+        const playerPath = `boxscore[0].${side}.players[0]`;
+        describe(playerPath, player);
+        if (player && typeof player === "object") samplePlayers.push([playerPath, player]);
+    }
+
+    for (const [playerPath, player] of samplePlayers) {
+        for (const [key, value] of Object.entries(player)) {
+            if (value && typeof value === "object" && !Array.isArray(value)) {
+                describe(`${playerPath}.${key}`, value);
+            } else if (Array.isArray(value) && value[0] && typeof value[0] === "object") {
+                describe(`${playerPath}.${key}[0]`, value[0]);
+            }
+        }
+    }
+
+    return shapes.join("; ") || "estructura vacía";
+}
+
+const liveMatchId = extractMatchId();
+let settingsKey = null;
+let lastStreamDiagnosticSignature = null;
+
+function enqueueLiveScoreUpdate(localScore, visitorScore, observedAt) {
+    if (!importSettings?.active) return;
+    browser.runtime.sendMessage({
+        type: "LIVE_MATCH_SCORE",
+        liveMatchId,
+        sessionId: importSettings.sessionId,
+        localScore,
+        visitorScore,
+        observedAt
+    }).then(response => {
+        if (!response?.ok) {
+            throw new Error(response?.error || "No se pudo encolar la actualización del marcador.");
+        }
+    }).catch(error => {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error("No se pudo encolar la actualización del marcador en la API.", error);
+        void appendCaptureActivity(`Marcador API no encolado: ${message}.`)
+            .catch(logError => console.error("No se pudo registrar el error del marcador API.", logError));
     });
+}
 
-    const localPlayers = localTeam.players ? localTeam.players.map(mapPlayerData) : [];
-    const visitPlayers = visitTeam.players ? visitTeam.players.map(mapPlayerData) : [];
-    const streamSignature = JSON.stringify(rawJson.teams);
+function parseStreamPayload(value) {
+    let payload = value;
+    for (let depth = 0; depth < 3 && typeof payload === "string"; depth += 1) {
+        try {
+            payload = JSON.parse(payload);
+        } catch {
+            return null;
+        }
+    }
+    return payload;
+}
+
+function findStreamValue(root, predicate) {
+    const queue = [{ value: root, depth: 0 }];
+    const seen = new WeakSet();
+    while (queue.length) {
+        const { value, depth } = queue.shift();
+        if (typeof value === "string") {
+            const parsed = parseStreamPayload(value);
+            if (parsed !== null && parsed !== value) queue.push({ value: parsed, depth });
+            continue;
+        }
+        if (!value || typeof value !== "object" || seen.has(value)) continue;
+        seen.add(value);
+        if (predicate(value)) return value;
+        if (depth < 6) {
+            for (const nested of Object.values(value)) {
+                if (nested && (typeof nested === "object" || typeof nested === "string")) {
+                    queue.push({ value: nested, depth: depth + 1 });
+                }
+            }
+        }
+    }
+    return null;
+}
+
+function findStreamTeams(root) {
+    const teamsContainer = findStreamValue(root, value =>
+        Array.isArray(value.teams) && value.teams.length >= 2
+    );
+    return teamsContainer?.teams ?? null;
+}
+
+function findStreamHeader(root) {
+    const payload = findStreamValue(root, value =>
+        value.header?.localTeam?.name && value.header?.visitorTeam?.name
+    );
+    return payload?.header ?? null;
+}
+
+function numericScore(value) {
+    if (typeof value !== "number" && typeof value !== "string") return null;
+    if (typeof value === "string" && value.trim() === "") return null;
+    const score = Number(value);
+    return Number.isSafeInteger(score) && score >= 0 ? score : null;
+}
+
+function scorePairFromTeams(teams) {
+    if (!Array.isArray(teams) || teams.length < 2) return null;
+    const scoreFor = team => {
+        if (Array.isArray(team?.periods)) {
+            const scores = team.periods.map(period => numericScore(
+                typeof period === "object" ? period.score ?? period.points ?? period.pts : period
+            )).filter(score => score !== null);
+            if (scores.length) return scores.reduce((total, score) => total + score, 0);
+        }
+        return numericScore(team?.score ?? team?.points ?? team?.pts ?? team?.accumulated?.pts);
+    };
+    const local = scoreFor(teams[0]);
+    const visitor = scoreFor(teams[1]);
+    return local === null || visitor === null ? null : { local, visitor };
+}
+
+function scorePairFromHeader(header) {
+    const local = numericScore(header?.score?.local);
+    const visitor = numericScore(header?.score?.visitor);
+    return local !== null && visitor !== null
+        ? { local, visitor }
+        : null;
+}
+
+function mapScoreboardPlayer(player) {
+    const accumulated = player?.accumulated ?? {};
+    const data = player?.data ?? {};
+    const stats = player?.stats ?? {};
+    return {
+        dorsal: player?.dorsal ?? player?.number ?? player?.player?.dorsal ?? "",
+        name: player?.name ?? player?.playerName ?? player?.fullName ?? player?.player?.name ?? "Desconocido",
+        points: accumulated.pts ?? data.score ?? stats.points ?? player?.points ?? player?.score ?? 0,
+        fouls: accumulated.fc ?? data.personal ?? stats.fouls ?? player?.fouls ?? player?.personalFouls ?? 0
+    };
+}
+
+function parseScoreSignature(value) {
+    const match = String(value ?? "").match(/^\s*(\d{1,3})\s*[-‐‑‒–—−]\s*(\d{1,3})\s*$/);
+    return match ? { local: Number(match[1]), visitor: Number(match[2]) } : null;
+}
+
+function processMatchData(rawJson, receivedAt, sourceUrl, observedScore) {
+    const payload = parseStreamPayload(rawJson);
+    const teams = findStreamTeams(payload);
+    const header = findStreamHeader(payload);
+    const score = parseScoreSignature(observedScore)
+        ?? scorePairFromTeams(teams)
+        ?? scorePairFromHeader(header);
+    if (!score || !Number.isSafeInteger(score.local) || !Number.isSafeInteger(score.visitor)
+        || score.local < 0 || score.visitor < 0) {
+        console.error("Error: El evento SSE no contiene un marcador reconocido.");
+        return false;
+    }
+
+    const localTeam = teams?.[0];
+    const visitTeam = teams?.[1];
+    const finalLocalScore = score.local;
+    const finalVisitScore = score.visitor;
+    const localName = localTeam?.name || header?.localTeam?.name || lastScoreboardData?.localName;
+    const visitName = visitTeam?.name || header?.visitorTeam?.name || lastScoreboardData?.visitName;
+
+    const localPlayers = Array.isArray(localTeam?.players)
+        ? localTeam.players.map(mapScoreboardPlayer)
+        : lastScoreboardData?.localPlayers ?? [];
+    const visitPlayers = Array.isArray(visitTeam?.players)
+        ? visitTeam.players.map(mapScoreboardPlayer)
+        : lastScoreboardData?.visitPlayers ?? [];
+    const streamSignature = JSON.stringify(teams ?? score);
     const streamChanged = streamSignature !== lastStreamSignature;
+    const scoreSignature = `${finalLocalScore}-${finalVisitScore}`;
+    const scoreChanged = scoreSignature !== lastStreamScoreSignature;
+    const originalUpdateAt = Number.isFinite(Date.parse(receivedAt ?? ""))
+        ? receivedAt
+        : new Date().toISOString();
+    const originalUpdateAtMs = Date.parse(originalUpdateAt);
+    const markerIsTrusted = lastOriginalMarker?.source === "sse"
+        || lastOriginalMarker?.source === "snapshot"
+        || (lastOriginalMarker?.source === "dom" && lastOriginalMarker.hasTeamContext);
+    const eventScoreDoesNotAdvanceMarker = markerIsTrusted
+        && finalLocalScore <= lastOriginalMarker.localScore
+        && finalVisitScore <= lastOriginalMarker.visitScore;
+    if (markerIsTrusted && originalUpdateAtMs < Date.parse(lastOriginalMarker.at)
+        && eventScoreDoesNotAdvanceMarker) {
+        if (importSettings?.active) {
+            void appendCaptureActivity(
+                `Evento SSE atrasado ignorado: ${scoreSignature}; marcador vigente ${lastOriginalMarker.localScore}-${lastOriginalMarker.visitScore}.`,
+                originalUpdateAt
+            ).catch(error => console.error("No se pudo registrar el evento SSE atrasado.", error));
+        }
+        return true;
+    }
+    if (!lastOriginalMarker || originalUpdateAtMs >= Date.parse(lastOriginalMarker.at)
+        || eventScoreDoesNotAdvanceMarker === false) {
+        lastOriginalMarker = {
+            localScore: finalLocalScore,
+            visitScore: finalVisitScore,
+            at: originalUpdateAt,
+            source: "sse",
+            hasTeamContext: true
+        };
+    }
     const teamToBlink = {
         local: previousScores.local === null || finalLocalScore > previousScores.local,
         visit: previousScores.visit === null || finalVisitScore > previousScores.visit
     };
-
-    injectScoreboard(
-        localTeam.name,
-        finalLocalScore,
-        visitTeam.name,
-        finalVisitScore,
-        localPlayers,
-        visitPlayers
-    );
-    triggerScoreBlink(teamToBlink);
-    previousScores = { local: finalLocalScore, visit: finalVisitScore };
-    console.log(`[STREAM] Nuevo marcador: ${finalLocalScore} - ${finalVisitScore} (Jugadores actualizados)`);
     if (streamChanged) {
         lastStreamSignature = streamSignature;
-        lastStreamUpdateAt = Date.now();
+        lastStreamUpdateAt = Math.max(lastStreamUpdateAt ?? 0, Date.parse(originalUpdateAt));
+    }
+    if (scoreChanged) {
+        lastStreamScoreSignature = scoreSignature;
         if (importSettings?.active) {
-            void appendCaptureActivity(`Evento SSE recibido: ${finalLocalScore}-${finalVisitScore}.`)
+            void appendCaptureActivity(`Marcador original actualizado (SSE): ${scoreSignature} (${sourceUrl || "origen desconocido"}).`, originalUpdateAt)
                 .catch(error => console.error("No se pudo registrar el evento SSE.", error));
+            enqueueLiveScoreUpdate(finalLocalScore, finalVisitScore, originalUpdateAt);
         }
     }
+
+    if (localName && visitName) {
+        lastScoreboardData = {
+            localName,
+            localPlayers,
+            visitName,
+            visitPlayers
+        };
+        injectScoreboard(
+            localName,
+            finalLocalScore,
+            visitName,
+            finalVisitScore,
+            localPlayers,
+            visitPlayers
+        );
+        triggerScoreBlink(teamToBlink);
+        previousScores = { local: finalLocalScore, visit: finalVisitScore };
+    }
+    console.log(`[STREAM] Nuevo marcador: ${finalLocalScore} - ${finalVisitScore} (Jugadores actualizados)`);
+    if (scoreChanged) {
+        const extensionUpdatedAt = new Date().toISOString();
+        const latencyMs = Date.parse(extensionUpdatedAt) - Date.parse(originalUpdateAt);
+        console.info(`[MATCHONLINE_SYNC] Extension scoreboard updated: ${scoreSignature} at ${extensionUpdatedAt}; ${latencyMs}ms after original SSE.`);
+        if (importSettings?.active) {
+            void appendCaptureActivity(`Marcador de la extensión actualizado (SSE): ${scoreSignature} (${latencyMs} ms).`, extensionUpdatedAt)
+                .catch(error => console.error("No se pudo registrar la actualización del marcador.", error));
+        }
+    }
+    return true;
 }
 
-function renderCapturedScoreboard(statsPayload, requestStartedAt) {
+function renderCapturedScoreboard(statsPayload, requestStartedAt, capturedAt) {
     const requestStartedAtMs = Date.parse(requestStartedAt ?? "");
-    if (lastStreamUpdateAt !== null
-        && (!Number.isFinite(requestStartedAtMs) || requestStartedAtMs < lastStreamUpdateAt)) return;
-
+    const snapshotIsStale = lastStreamUpdateAt !== null
+        && (!Number.isFinite(requestStartedAtMs) || requestStartedAtMs < lastStreamUpdateAt);
     const header = statsPayload?.header;
     const localTeam = header?.localTeam;
     const visitTeam = header?.visitorTeam;
-    const localScore = Number(header?.score?.local);
-    const visitScore = Number(header?.score?.visitor);
-    if (!localTeam?.name || !visitTeam?.name || !Number.isFinite(localScore) || !Number.isFinite(visitScore)) {
+    const snapshotLocalScore = Number(header?.score?.local);
+    const snapshotVisitScore = Number(header?.score?.visitor);
+    if (!localTeam?.name || !visitTeam?.name
+        || !Number.isFinite(snapshotLocalScore) || !Number.isFinite(snapshotVisitScore)) {
         return;
+    }
+    if (snapshotIsStale && lastScoreboardData) return;
+
+    const originalMarkerAtMs = Date.parse(lastOriginalMarker?.at ?? "");
+    const originalMarkerIsTrusted = lastOriginalMarker?.source === "sse"
+        || lastOriginalMarker?.source === "snapshot"
+        || (lastOriginalMarker?.source === "dom" && lastOriginalMarker.hasTeamContext);
+    const snapshotScoreIsBehind = originalMarkerIsTrusted
+        && (snapshotLocalScore < lastOriginalMarker.localScore
+            || snapshotVisitScore < lastOriginalMarker.visitScore);
+    const originalMarkerArrivedAfterRequest = lastOriginalMarker
+        && (!Number.isFinite(requestStartedAtMs) || originalMarkerAtMs > requestStartedAtMs);
+    const useOriginalMarker = Boolean(originalMarkerArrivedAfterRequest || snapshotScoreIsBehind);
+    const localScore = useOriginalMarker ? lastOriginalMarker.localScore : snapshotLocalScore;
+    const visitScore = useOriginalMarker ? lastOriginalMarker.visitScore : snapshotVisitScore;
+    if (!useOriginalMarker && !snapshotIsStale) {
+        lastOriginalMarker = {
+            localScore: snapshotLocalScore,
+            visitScore: snapshotVisitScore,
+            at: Number.isFinite(Date.parse(capturedAt ?? ""))
+                ? capturedAt
+                : new Date().toISOString(),
+            source: "snapshot",
+            hasTeamContext: true
+        };
     }
 
     const boxscore = Array.isArray(statsPayload.boxscore) ? statsPayload.boxscore : [];
     const totals = boxscore.find(entry => Number(entry?.period) === 0) ?? boxscore[boxscore.length - 1];
-    const mapPlayerData = player => ({
-        dorsal: player.dorsal || "",
-        name: player.name || "Desconocido",
-        points: player.accumulated?.pts ?? player.data?.score ?? 0,
-        fouls: player.accumulated?.fc ?? player.data?.personal ?? 0
-    });
     const localPlayers = Array.isArray(totals?.local?.players)
-        ? totals.local.players.map(mapPlayerData)
+        ? totals.local.players.map(mapScoreboardPlayer)
         : [];
     const visitPlayers = Array.isArray(totals?.visitor?.players)
-        ? totals.visitor.players.map(mapPlayerData)
+        ? totals.visitor.players.map(mapScoreboardPlayer)
         : [];
+    lastScoreboardData = {
+        localName: localTeam.name,
+        localPlayers,
+        visitName: visitTeam.name,
+        visitPlayers
+    };
 
     injectScoreboard(
         localTeam.name,
@@ -106,6 +397,87 @@ function renderCapturedScoreboard(statsPayload, requestStartedAt) {
         visitPlayers
     );
     previousScores = { local: localScore, visit: visitScore };
+    lastStreamScoreSignature = `${localScore}-${visitScore}`;
+    const extensionUpdatedAt = new Date().toISOString();
+    const captureAt = Number.isFinite(Date.parse(capturedAt ?? "")) ? capturedAt : null;
+    const latencyMs = captureAt === null ? null : Date.parse(extensionUpdatedAt) - Date.parse(captureAt);
+    console.info(`[MATCHONLINE_SYNC] Extension scoreboard updated from page snapshot: ${localScore}-${visitScore} at ${extensionUpdatedAt}; capture latency=${latencyMs ?? "unknown"}ms.`);
+    if (importSettings?.active) {
+        void appendCaptureActivity(
+            `Marcador de la extensión actualizado (snapshot): ${localScore}-${visitScore} (${latencyMs ?? "?"} ms).`,
+            extensionUpdatedAt
+        ).catch(error => console.error("No se pudo registrar la actualización del marcador.", error));
+    }
+}
+
+function processOriginalDomScore(data) {
+    const localScore = Number(data?.localScore);
+    const visitScore = Number(data?.visitorScore);
+    if (!Number.isInteger(localScore) || !Number.isInteger(visitScore)
+        || localScore < 0 || visitScore < 0) return;
+
+    const detectedAt = Number.isFinite(Date.parse(data.detectedAt ?? ""))
+        ? data.detectedAt
+        : new Date().toISOString();
+    const detectedAtMs = Date.parse(detectedAt);
+    lastStreamUpdateAt = Math.max(lastStreamUpdateAt ?? 0, detectedAtMs);
+    const scoreSignature = `${localScore}-${visitScore}`;
+    if (!lastOriginalMarker || detectedAtMs >= Date.parse(lastOriginalMarker.at)) {
+        lastOriginalMarker = {
+            localScore,
+            visitScore,
+            at: detectedAt,
+            source: "dom",
+            hasTeamContext: Boolean(data.hasTeamContext)
+        };
+    }
+    const scoreChanged = scoreSignature !== lastStreamScoreSignature;
+    const shouldSubmitVerifiedScore = Boolean(data.hasTeamContext)
+        && scoreSignature !== lastDomScoreSubmittedSignature;
+    if (!scoreChanged && !shouldSubmitVerifiedScore) return;
+    if (scoreChanged) lastStreamScoreSignature = scoreSignature;
+
+    if (importSettings?.active && scoreChanged) {
+        const context = data.hasTeamContext ? "equipos verificados" : "equipos no verificados";
+        void appendCaptureActivity(`Marcador original actualizado (DOM, ${context}): ${scoreSignature} (${data.sourceUrl || "documento desconocido"}).`, detectedAt)
+            .catch(error => console.error("No se pudo registrar la actualización DOM del marcador.", error));
+    }
+    if (importSettings?.active && shouldSubmitVerifiedScore) {
+        lastDomScoreSubmittedSignature = scoreSignature;
+        void appendCaptureActivity(`Marcador DOM verificado para la API: ${scoreSignature}.`, detectedAt)
+            .catch(error => console.error("No se pudo registrar la verificación DOM del marcador.", error));
+        enqueueLiveScoreUpdate(localScore, visitScore, detectedAt);
+    }
+
+    if (!lastScoreboardData) {
+        console.info(`[MATCHONLINE_SYNC] Original marker DOM changed: ${scoreSignature}; waiting for scoreboard data.`);
+        return;
+    }
+
+    const teamToBlink = {
+        local: previousScores.local === null || localScore > previousScores.local,
+        visit: previousScores.visit === null || visitScore > previousScores.visit
+    };
+    injectScoreboard(
+        lastScoreboardData.localName,
+        localScore,
+        lastScoreboardData.visitName,
+        visitScore,
+        lastScoreboardData.localPlayers,
+        lastScoreboardData.visitPlayers
+    );
+    triggerScoreBlink(teamToBlink);
+    previousScores = { local: localScore, visit: visitScore };
+
+    const extensionUpdatedAt = new Date().toISOString();
+    const latencyMs = Date.parse(extensionUpdatedAt) - detectedAtMs;
+    console.info(`[MATCHONLINE_SYNC] Extension scoreboard updated from original DOM: ${scoreSignature} at ${extensionUpdatedAt}; ${latencyMs}ms after page update.`);
+    if (importSettings?.active) {
+        void appendCaptureActivity(
+            `Marcador de la extensión actualizado (DOM): ${scoreSignature} (${latencyMs} ms).`,
+            extensionUpdatedAt
+        ).catch(error => console.error("No se pudo registrar la actualización DOM del marcador.", error));
+    }
 }
 
 async function readImportSettings() {
@@ -128,8 +500,7 @@ async function updateStoredStatus(patch) {
     await browser.storage.local.set({ [settingsKey]: next });
 }
 
-function appendCaptureActivity(message) {
-    const at = new Date().toISOString();
+function appendCaptureActivity(message, at = new Date().toISOString()) {
     const write = captureActivityQueue.then(async () => {
         if (!settingsKey) return;
         const current = await readImportSettings();
@@ -138,7 +509,7 @@ function appendCaptureActivity(message) {
         await browser.storage.local.set({
             [settingsKey]: {
                 ...current,
-                activityLog: [...activityLog, { at, message }].slice(-10)
+                activityLog: [...activityLog, { at, message }]
             }
         });
     });
@@ -161,12 +532,13 @@ function handleCapturedPayloads(payloads, captureDetails = {}) {
     if (statsPayload?.header) {
         renderCapturedScoreboard(
             statsPayload,
-            captureDetails.requestStartedAt ?? payloads?.requestStartedAt
+            captureDetails.requestStartedAt ?? payloads?.requestStartedAt,
+            captureDetails.capturedAt ?? payloads?.capturedAt
         );
     }
     if (captureDetails.fresh && importSettings?.active) {
         const source = captureDetails.sourcePath || payloads?.sourcePath || "origen desconocido";
-        void appendCaptureActivity(`Datos recibidos de la web: ${source}.`)
+        void appendCaptureActivity(`Datos recibidos de la web: ${source}.`, captureDetails.capturedAt ?? payloads?.capturedAt)
             .catch(error => console.error("No se pudo registrar la respuesta de la web.", error));
     }
     if (!importSettings?.active) return;
@@ -177,22 +549,74 @@ function handleCapturedPayloads(payloads, captureDetails = {}) {
 
     const requestStartedAt = captureDetails.requestStartedAt ?? payloads?.requestStartedAt;
     const requestStartedAtMs = Date.parse(requestStartedAt ?? "");
-    if (lastStreamUpdateAt !== null
-        && (!Number.isFinite(requestStartedAtMs) || requestStartedAtMs < lastStreamUpdateAt)) {
-        void appendCaptureActivity("Snapshot anterior al último SSE; esperando el siguiente refresco de la web.")
+    const snapshotPredatesLatestScore = lastStreamUpdateAt !== null
+        && (!Number.isFinite(requestStartedAtMs) || requestStartedAtMs < lastStreamUpdateAt);
+    if (snapshotPredatesLatestScore) {
+        void appendCaptureActivity(
+            "Snapshot completo anterior al último SSE; se conserva el marcador más reciente y se envía para iniciar la importación."
+        )
             .catch(error => console.error("No se pudo registrar el snapshot atrasado.", error));
-        return;
     }
 
-    const snapshot = { statsPayload, pbpPayload };
-    const signature = JSON.stringify(snapshot);
+    const liveScoreIsTrusted = lastOriginalMarker?.source === "sse"
+        || lastOriginalMarker?.source === "snapshot"
+        || (lastOriginalMarker?.source === "dom" && lastOriginalMarker.hasTeamContext);
+    const snapshotScore = statsPayload.header.score ?? {};
+    const snapshotLocalScore = Number(snapshotScore.local);
+    const snapshotVisitScore = Number(snapshotScore.visitor);
+    let submittedStatsPayload = statsPayload;
+    if (liveScoreIsTrusted
+        && (!Number.isFinite(snapshotLocalScore)
+            || !Number.isFinite(snapshotVisitScore)
+            || snapshotLocalScore < lastOriginalMarker.localScore
+            || snapshotVisitScore < lastOriginalMarker.visitScore)) {
+        const preservedLocalScore = Number.isFinite(snapshotLocalScore)
+            ? Math.max(snapshotLocalScore, lastOriginalMarker.localScore)
+            : lastOriginalMarker.localScore;
+        const preservedVisitScore = Number.isFinite(snapshotVisitScore)
+            ? Math.max(snapshotVisitScore, lastOriginalMarker.visitScore)
+            : lastOriginalMarker.visitScore;
+        submittedStatsPayload = {
+            ...statsPayload,
+            header: {
+                ...statsPayload.header,
+                score: {
+                    ...snapshotScore,
+                    local: preservedLocalScore,
+                    visitor: preservedVisitScore
+                }
+            }
+        };
+        void appendCaptureActivity(
+            `Snapshot de estadísticas atrasado; se conserva el marcador no regresivo ${preservedLocalScore}-${preservedVisitScore}.`
+        ).catch(error => console.error("No se pudo registrar la corrección del snapshot.", error));
+    }
+
+    const submittedSnapshot = { statsPayload: submittedStatsPayload, pbpPayload };
+    const signature = JSON.stringify(submittedSnapshot);
     if (signature === lastSnapshotSignature) return;
     lastSnapshotSignature = signature;
+    const boxscoreDiagnostics = getBoxscoreDiagnosticCounts(statsPayload);
+    void appendCaptureActivity(
+        `Snapshot capturado: ${statsPayload.boxscore.length} periodos; ${boxscoreDiagnostics.players} jugadores boxscore, ${boxscoreDiagnostics.playersWithNumericStats} con estadísticas numéricas; ${pbpPayload.playByPlay.length} eventos PBP.`,
+        captureDetails.capturedAt ?? payloads?.capturedAt
+    ).catch(error => console.error("No se pudo registrar el diagnóstico del snapshot.", error));
+    const boxscoreStructure = describeBoxscoreStructure(statsPayload);
+    if (boxscoreStructure !== lastBoxscoreStructureSignature) {
+        lastBoxscoreStructureSignature = boxscoreStructure;
+        void appendCaptureActivity(
+            `Estructura boxscore (claves/tipos, sin valores): ${boxscoreStructure}.`,
+            captureDetails.capturedAt ?? payloads?.capturedAt
+        ).catch(error => console.error("No se pudo registrar la estructura del boxscore.", error));
+    }
     browser.runtime.sendMessage({
         type: "LIVE_MATCH_SNAPSHOT",
         liveMatchId,
         sessionId: importSettings.sessionId,
-        snapshot
+        capturedAt: captureDetails.capturedAt ?? payloads?.capturedAt,
+        requestStartedAt,
+        sourcePath: captureDetails.sourcePath ?? payloads?.sourcePath,
+        snapshot: submittedSnapshot
     }).then(response => {
         if (!response?.ok) {
             return updateStoredStatus({ status: "failed", error: response?.error || "No se pudo encolar el snapshot." });
@@ -208,7 +632,7 @@ window.addEventListener("message", event => {
         || event.data?.channel !== PAGE_CAPTURE_CHANNEL) return;
     if (event.data.type === "PAGE_REFRESH_STARTED" && importSettings?.active) {
         const source = event.data.sourcePath || "origen desconocido";
-        void appendCaptureActivity(`La web inicia actualización: ${source}.`)
+        void appendCaptureActivity(`La web inicia actualización: ${source}.`, event.data.at)
             .catch(error => console.error("No se pudo registrar el inicio de actualización.", error));
     }
     if (event.data.type === "PAYLOADS") {
@@ -226,10 +650,54 @@ window.addEventListener("message", event => {
     }
     if (event.data.type === "STREAM_EVENT") {
         try {
-            processMatchData(JSON.parse(event.data.data));
+            const payload = parseStreamPayload(event.data.data);
+            const processed = processMatchData(
+                payload,
+                event.data.receivedAt,
+                event.data.sourceUrl,
+                event.data.score
+            );
+            if (!processed && importSettings?.active) {
+                const diagnostic = event.data.scoreDiagnostic || "estructura desconocida";
+                if (diagnostic !== lastStreamDiagnosticSignature) {
+                    lastStreamDiagnosticSignature = diagnostic;
+                    void appendCaptureActivity(`SSE recibido sin marcador interpretable: ${diagnostic}.`, event.data.receivedAt)
+                        .catch(error => console.error("No se pudo registrar la estructura SSE.", error));
+                }
+            }
         } catch (error) {
             console.error("Error al parsear o procesar datos del stream:", error);
         }
+    }
+    if (event.data.type === "DOM_SCORE") {
+        try {
+            processOriginalDomScore(event.data);
+        } catch (error) {
+            console.error("Error al procesar el cambio del marcador original en el DOM.", error);
+        }
+    }
+    if (event.data.type === "DOM_SCORE_DIAGNOSTIC") {
+        const message = event.data.message || "No se pudo localizar el marcador original en el DOM.";
+        console.info(`[MATCHONLINE_SYNC] ${message}`);
+        if (importSettings?.active) {
+            void appendCaptureActivity(`Diagnóstico marcador DOM: ${message}`)
+                .catch(error => console.error("No se pudo registrar el diagnóstico del marcador DOM.", error));
+        }
+    }
+    if (event.data.type === "STREAM_HOOK_STATUS" && importSettings?.active) {
+        const source = event.data.sourceUrl || "sin conexión coincidente";
+        const transport = event.data.transport ? ` (${event.data.transport})` : "";
+        const lastEvent = event.data.lastEventAt
+            ? `último evento ${event.data.lastEventAt} (${event.data.lastScore ?? "marcador no parseado"})`
+            : "sin eventos recibidos";
+        const scoreDiagnostic = event.data.lastScore === null && event.data.lastScoreDiagnostic
+            ? `; estructura ${event.data.lastScoreDiagnostic}`
+            : "";
+        const status = event.data.observed
+            ? `SSE observado${transport}: ${source}; ${event.data.eventsReceived ?? 0} eventos, ${lastEvent}${scoreDiagnostic}.`
+            : "SSE de la página aún no observado; esperando su registro.";
+        void appendCaptureActivity(status)
+            .catch(error => console.error("No se pudo registrar el estado SSE.", error));
     }
     if (event.data.type === "STREAM_HOOK_ERROR") {
         streamHookError = event.data.error || "No se pudo observar el stream SSE de la página.";
@@ -248,6 +716,8 @@ browser.storage.onChanged.addListener((changes, areaName) => {
     importSettings = changes[settingsKey].newValue ?? null;
     if (!previous?.active && importSettings?.active) {
         lastSnapshotSignature = null;
+        lastDomScoreSubmittedSignature = null;
+        lastStreamDiagnosticSignature = null;
         void appendCaptureActivity("Importación iniciada; esperando la actualización de datos de la web.")
             .catch(error => console.error("No se pudo registrar el inicio de importación.", error));
         requestCapturedPayloads();

@@ -36,6 +36,11 @@ function updateImportPanel(panel, state) {
     const statusNode = panel.querySelector("#matchonline-import-status");
     const lastResultNode = panel.querySelector("#matchonline-import-last-result");
     const logList = panel.querySelector("#matchonline-import-log");
+    const scrollPosition = Number(logList.scrollTop) || 0;
+    const scrollHeight = Number(logList.scrollHeight) || 0;
+    const clientHeight = Number(logList.clientHeight) || 0;
+    const wasAtBottom = scrollHeight <= clientHeight
+        || scrollHeight - clientHeight - scrollPosition <= 24;
     const statuses = {
         active: "Importación activa",
         sending: "Enviando estadísticas...",
@@ -66,19 +71,25 @@ function updateImportPanel(panel, state) {
         lastResultNode.hidden = true;
     }
 
-    const logs = Array.isArray(state?.activityLog) ? state.activityLog.slice(-4).reverse() : [];
+    const logs = Array.isArray(state?.activityLog) ? state.activityLog : [];
     logList.replaceChildren(...logs.map(entry => {
         const item = document.createElement("li");
-        const timestamp = new Date(entry.at).toLocaleTimeString();
+        const timestamp = new Date(entry.at).toLocaleTimeString(undefined, {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+            fractionalSecondDigits: 3
+        });
         item.textContent = `${timestamp} · ${entry.message}`;
         return item;
     }));
     logList.hidden = logs.length === 0;
+    logList.scrollTop = wasAtBottom ? logList.scrollHeight : scrollPosition;
 }
 
 function addActivityEntry(state, message) {
     const entry = { at: new Date().toISOString(), message };
-    return [...(Array.isArray(state?.activityLog) ? state.activityLog : []), entry].slice(-10);
+    return [...(Array.isArray(state?.activityLog) ? state.activityLog : []), entry];
 }
 
 async function loadImportContext(panel) {

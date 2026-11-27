@@ -57,21 +57,25 @@
 }
 
 #matchonline-import-log {
+    max-height: 220px !important;
     margin: 8px 0 0 !important;
-    padding: 8px 0 0 18px !important;
+    padding: 8px 8px 8px 18px !important;
+    overflow-x: hidden !important;
+    overflow-y: auto !important;
     border-top: 1px solid #d5dde5 !important;
     color: #4a5967 !important;
     font-size: 0.8rem !important;
     line-height: 1.35 !important;
+    overscroll-behavior: contain !important;
+    touch-action: pan-y !important;
+    -webkit-overflow-scrolling: touch !important;
 }
 
 #matchonline-import-log li {
-    display: -webkit-box !important;
+    display: block !important;
     margin: 3px 0 !important;
-    overflow: hidden !important;
     overflow-wrap: anywhere !important;
-    -webkit-box-orient: vertical !important;
-    -webkit-line-clamp: 1 !important;
+    white-space: normal !important;
 }
 
 #matchonline-live-import p {

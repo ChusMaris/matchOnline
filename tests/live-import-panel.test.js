@@ -85,7 +85,16 @@ test("hides and disables fields while importing, then restores them on cancel", 
     const cancelButton = {};
     const statusNode = {};
     const lastResultNode = {};
-    const logList = { replaceChildren() {} };
+    const logList = {
+        children: [],
+        scrollTop: 0,
+        scrollHeight: 0,
+        clientHeight: 100,
+        replaceChildren(...children) {
+            this.children = children;
+            this.scrollHeight = children.length * 20;
+        }
+    };
     const errorNode = {};
     const elements = new Map([
         ["#matchonline-import-fields", fields],
@@ -106,6 +115,7 @@ test("hides and disables fields while importing, then restores them on cancel", 
         `${source.slice(start, end)}\nstate => updateImportPanel(panel, state)`,
         {
             panel,
+            document: { createElement: tagName => new Element(tagName) },
             currentState: null,
             directMatchId: "12345",
             storageKey: "liveImport:1:12345",
@@ -113,13 +123,39 @@ test("hides and disables fields while importing, then restores them on cancel", 
         }
     );
 
-    applyState({ active: true, status: "active", metadata: {} });
+    const activityLog = Array.from({ length: 25 }, (_, index) => ({
+        at: new Date(Date.UTC(2026, 0, 1, 0, 0, index, index)).toISOString(),
+        message: `log ${index}`
+    }));
+    applyState({ active: true, status: "active", metadata: {}, activityLog });
     assert.equal(fields.hidden, true);
     assert.equal(input.disabled, true);
     assert.equal(elements.get("#matchonline-import-summary").hidden, false);
     assert.doesNotMatch(summaryLines[1].textContent, /Cada/);
     assert.equal(startButton.hidden, true);
     assert.equal(cancelButton.hidden, false);
+    assert.equal(logList.children.length, 25);
+    assert.match(logList.children[0].textContent, /log 0$/);
+    assert.match(logList.children[24].textContent, /log 24$/);
+    assert.equal(logList.scrollTop, logList.scrollHeight);
+    assert.ok(logList.children[24].textContent.includes(
+        new Date(activityLog[24].at).toLocaleTimeString(undefined, {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+            fractionalSecondDigits: 3
+        })
+    ));
+
+    logList.scrollTop = 100;
+    const extendedLog = [
+        ...activityLog,
+        { at: new Date().toISOString(), message: "log 25" }
+    ];
+    applyState({ active: true, status: "active", metadata: {}, activityLog: extendedLog });
+    assert.equal(logList.children.length, 26);
+    assert.equal(logList.scrollTop, 100);
+    assert.match(logList.children[25].textContent, /log 25$/);
 
     applyState({ active: false, status: "inactive" });
     assert.equal(fields.hidden, false);
@@ -128,4 +164,24 @@ test("hides and disables fields while importing, then restores them on cancel", 
     assert.equal(startButton.hidden, false);
     assert.equal(cancelButton.hidden, true);
     assert.match(css, /#matchonline-live-import #matchonline-import-fields\[hidden\][\s\S]*?display:\s*none\s*!important/);
+    assert.match(css, /#matchonline-import-log[\s\S]*?overflow-y:\s*auto/);
+    assert.match(css, /#matchonline-import-log li[\s\S]*?white-space:\s*normal/);
+});
+
+test("keeps all import activity when appending an entry", () => {
+    const start = source.indexOf("function addActivityEntry(");
+    const end = source.indexOf("async function loadImportContext(", start);
+    const addEntry = runInNewContext(
+        `${source.slice(start, end)}\naddActivityEntry`,
+        {}
+    );
+    const activityLog = Array.from({ length: 20 }, (_, index) => ({
+        at: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
+        message: `log ${index}`
+    }));
+
+    const nextLog = addEntry({ activityLog }, "new entry");
+    assert.equal(nextLog.length, 21);
+    assert.equal(nextLog[0].message, "log 0");
+    assert.equal(nextLog[20].message, "new entry");
 });
