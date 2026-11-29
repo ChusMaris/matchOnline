@@ -35,6 +35,10 @@
 - [x] 2.26 Log safe player/stat counts at snapshot capture and after the API response for browser-based diagnosis.
 - [x] 2.27 Log bounded boxscore/player field names and types when no numeric stats are detected, without payload values.
 - [x] 2.28 Continue searching nested SSE payloads and add regression coverage for player names, points, and fouls in wrapped events.
+- [x] 2.29 Resolve UUID-only boxscore names and derive player points/fouls from matching play-by-play events.
+- [x] 2.30 Build the player roster across all boxscore periods, supplement it with team-matched play-by-play actors, and retain players through sparse SSE updates.
+- [x] 2.31 Count personal fouls only from federation `P`, `P1`, and `P2` events, and exclude `F1` missed free throws.
+- [x] 2.32 Add regression coverage matching Kenai's direct-match chronology, including free throws, personal-foul events, and duplicate records.
 
 ## 3. Verify and package
 
@@ -68,3 +72,5 @@
 - [x] 3.28 Bump the extension version and build a clean XPI with corrected player names, points, and fouls from SSE data.
 - [x] 3.29 Bump the extension version and build a clean XPI with live-import player-stat diagnostics.
 - [x] 3.30 Bump the extension version and build a clean XPI with safe boxscore structure diagnostics.
+- [x] 3.31 Bump the extension version and build a clean XPI with the live roster and foul deduplication fixes.
+- [x] 3.32 Bump the extension version and build a clean XPI with corrected personal-foul event mapping.

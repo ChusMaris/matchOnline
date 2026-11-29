@@ -9,7 +9,7 @@
     }
   },
   "name": "MatchOnlineStats",
-  "version": "1.4.32",
+  "version": "1.4.36",
 
   "permissions": [
     "https://www.basquetcatala.cat/*",

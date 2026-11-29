@@ -161,6 +161,436 @@ test("maps player names, points and fouls from a nested SSE payload", () => {
     );
 });
 
+test("resolves UUID-only boxscore names, points and fouls from play-by-play", () => {
+    const listeners = new Map();
+    const renderedScores = [];
+    const window = {
+        location: {
+            origin: "https://www.basquetcatala.cat",
+            pathname: "/estadistica/directe/302113"
+        },
+        addEventListener(type, listener) {
+            listeners.set(type, listener);
+        },
+        postMessage() {}
+    };
+    const browser = {
+        runtime: {
+            sendMessage() {
+                return Promise.resolve({ ok: true });
+            }
+        },
+        storage: {
+            onChanged: { addListener() {} }
+        }
+    };
+
+    runInNewContext(
+        `${source}\nimportSettings = { active: false };`,
+        {
+            window,
+            browser,
+            console,
+            injectScoreboard: (...args) => renderedScores.push(args),
+            triggerScoreBlink() {}
+        }
+    );
+    listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            type: "PAYLOADS",
+            payloads: {
+                statsPayload: {
+                    header: {
+                        localTeam: { uuid: "local-team", name: "Local" },
+                        visitorTeam: { uuid: "visitor-team", name: "Visitante" },
+                        score: { local: 4, visitor: 3 }
+                    },
+                    boxscore: [{
+                        period: 0,
+                        local: { players: [{ uuid: "local-player" }] },
+                        visitor: { players: [{ uuid: "visitor-player" }] }
+                    }]
+                },
+                pbpPayload: {
+                    playByPlay: [
+                        { uuid: "local-player", actorName: "LOCAL PLAYER", dorsal: 7, teamUuid: "local-team", eventTypeCode: "D2", localScore: 2, visitorScore: 0 },
+                        { uuid: "local-player", actorName: "LOCAL PLAYER", dorsal: 7, teamUuid: "local-team", eventTypeCode: "D2", localScore: 4, visitorScore: 0 },
+                        { uuid: "visitor-player", actorName: "VISITOR PLAYER", dorsal: 9, teamUuid: "visitor-team", eventTypeCode: "D3", localScore: 4, visitorScore: 3 },
+                        {
+                            eventUuid: "personal-foul",
+                            uuid: "local-player",
+                            actorName: "LOCAL PLAYER",
+                            dorsal: 7,
+                            teamUuid: "local-team",
+                            eventTypeCode: "P2",
+                            eventTypeId: 531,
+                            eventSubTypeId: 161,
+                            localScore: 4,
+                            visitorScore: 3
+                        },
+                        ...Array.from({ length: 10 }, (_, index) => ({
+                            eventUuid: index < 8 ? `missed-ft-${index}` : undefined,
+                            uuid: "local-player",
+                            actorName: "LOCAL PLAYER",
+                            dorsal: 7,
+                            teamUuid: "local-team",
+                            eventTypeCode: "F1",
+                            eventTypeId: 524,
+                            eventSubTypeId: 96,
+                            localScore: 4,
+                            visitorScore: 3
+                        }))
+                    ]
+                }
+            }
+        }
+    });
+
+    assert.deepEqual(
+        JSON.parse(JSON.stringify(renderedScores[0].slice(4))),
+        [
+            [{ uuid: "local-player", dorsal: "7", name: "LOCAL PLAYER", points: 4, fouls: 1 }],
+            [{ uuid: "visitor-player", dorsal: "9", name: "VISITOR PLAYER", points: 3, fouls: 0 }]
+        ]
+    );
+});
+
+test("counts P, P1 and P2 as personal fouls but not F1 missed free throws", () => {
+    const listeners = new Map();
+    const renderedScores = [];
+    const window = {
+        location: {
+            origin: "https://www.basquetcatala.cat",
+            pathname: "/estadistica/directe/302113"
+        },
+        addEventListener(type, listener) {
+            listeners.set(type, listener);
+        },
+        postMessage() {}
+    };
+    const browser = {
+        runtime: {
+            sendMessage() {
+                return Promise.resolve({ ok: true });
+            }
+        },
+        storage: {
+            onChanged: { addListener() {} }
+        }
+    };
+
+    runInNewContext(
+        `${source}\nimportSettings = { active: false };`,
+        {
+            window,
+            browser,
+            console,
+            injectScoreboard: (...args) => renderedScores.push(args),
+            triggerScoreBlink() {}
+        }
+    );
+
+    const personalFoulCodes = [
+        ["P", 159],
+        ["P1", 160],
+        ["P2", 161]
+    ];
+    listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            type: "PAYLOADS",
+            payloads: {
+                statsPayload: {
+                    header: {
+                        localTeam: { uuid: "local-team", name: "Local" },
+                        visitorTeam: { uuid: "visitor-team", name: "Visitante" },
+                        score: { local: 0, visitor: 0 }
+                    },
+                    boxscore: [{
+                        period: 0,
+                        local: { players: [{ uuid: "local-player" }] },
+                        visitor: { players: [] }
+                    }]
+                },
+                pbpPayload: {
+                    playByPlay: [
+                        {
+                            eventUuid: "missed-ft",
+                            uuid: "local-player",
+                            actorName: "LOCAL PLAYER",
+                            dorsal: "14",
+                            teamUuid: "local-team",
+                            eventTypeCode: "F1",
+                            eventTypeId: 524,
+                            eventSubTypeId: 96,
+                            localScore: 0,
+                            visitorScore: 0
+                        },
+                        ...personalFoulCodes.map(([eventTypeCode, eventSubTypeId]) => ({
+                            eventUuid: `foul-${eventTypeCode}`,
+                            uuid: "local-player",
+                            actorName: "LOCAL PLAYER",
+                            dorsal: "14",
+                            teamUuid: "local-team",
+                            eventTypeCode,
+                            eventTypeId: 531,
+                            eventSubTypeId,
+                            localScore: 0,
+                            visitorScore: 0
+                        }))
+                    ]
+                }
+            }
+        }
+    });
+
+    const localPlayer = renderedScores[0][4][0];
+    assert.equal(localPlayer.points, 0);
+    assert.equal(localPlayer.fouls, 3);
+});
+
+test("keeps the full roster across periods and counts duplicate personal-foul events once", () => {
+    const listeners = new Map();
+    const renderedScores = [];
+    const foulDiagnostics = [];
+    const window = {
+        location: {
+            origin: "https://www.basquetcatala.cat",
+            pathname: "/estadistica/directe/302113"
+        },
+        addEventListener(type, listener) {
+            listeners.set(type, listener);
+        },
+        postMessage() {}
+    };
+    const browser = {
+        runtime: {
+            sendMessage() {
+                return Promise.resolve({ ok: true });
+            }
+        },
+        storage: {
+            onChanged: { addListener() {} }
+        }
+    };
+
+    runInNewContext(
+        `${source}\nimportSettings = { active: false };`,
+        {
+            window,
+            browser,
+            console: {
+                log() {},
+                error() {},
+                info(message) {
+                    foulDiagnostics.push(String(message));
+                }
+            },
+            injectScoreboard: (...args) => renderedScores.push(args),
+            triggerScoreBlink() {}
+        }
+    );
+
+    const capturedAt = new Date().toISOString();
+    listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            type: "PAYLOADS",
+            payloads: {
+                statsPayload: {
+                    header: {
+                        localTeam: { uuid: "local-team", name: "Local" },
+                        visitorTeam: { uuid: "visitor-team", name: "Visitante" },
+                        score: { local: 2, visitor: 3 }
+                    },
+                    boxscore: [
+                        {
+                            period: 0,
+                            local: { uuid: "local-team", players: [] },
+                            visitor: { uuid: "visitor-team", players: [] }
+                        },
+                        {
+                            period: 1,
+                            local: { uuid: "local-team", players: [{ uuid: "local-player" }] },
+                            visitor: { uuid: "visitor-team", players: [{ uuid: "visitor-player" }] }
+                        },
+                        {
+                            period: 2,
+                            local: {
+                                uuid: "local-team",
+                                players: [
+                                    { uuid: "local-player", accumulated: { pts: 2 } },
+                                    { uuid: "local-bench", name: "LOCAL BENCH", dorsal: "8", accumulated: { pts: 0 } }
+                                ]
+                            },
+                            visitor: {
+                                uuid: "visitor-team",
+                                players: [
+                                    { uuid: "visitor-player", accumulated: { pts: 3 } },
+                                    { uuid: "visitor-bench", name: "VISITOR BENCH", dorsal: "11", accumulated: { pts: 0 } }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                pbpPayload: {
+                    playByPlay: [
+                        {
+                            eventUuid: "score-local",
+                            uuid: "local-player",
+                            actorName: "LOCAL PLAYER",
+                            dorsal: "7",
+                            teamUuid: "local-team",
+                            eventTypeCode: "D2",
+                            localScore: 2,
+                            visitorScore: 0
+                        },
+                        {
+                            eventUuid: "score-visitor",
+                            uuid: "visitor-player",
+                            actorName: "VISITOR PLAYER",
+                            dorsal: "9",
+                            teamUuid: "visitor-team",
+                            eventTypeCode: "D3",
+                            localScore: 2,
+                            visitorScore: 3
+                        },
+                        {
+                            eventUuid: "same-foul",
+                            uuid: "local-player",
+                            actorName: "LOCAL PLAYER",
+                            teamUuid: "local-team",
+                            eventTypeCode: "P2",
+                            eventTypeId: 531,
+                            eventSubTypeId: 161,
+                            localScore: 2,
+                            visitorScore: 3
+                        },
+                        {
+                            eventUuid: "same-foul",
+                            uuid: "local-player",
+                            actorName: "LOCAL PLAYER",
+                            teamUuid: "local-team",
+                            eventTypeCode: "P2",
+                            eventTypeId: 531,
+                            eventSubTypeId: 161,
+                            localScore: 2,
+                            visitorScore: 3
+                        },
+                        {
+                            eventUuid: "missed-free-throw",
+                            uuid: "local-player",
+                            actorName: "LOCAL PLAYER",
+                            dorsal: "7",
+                            teamUuid: "local-team",
+                            eventTypeCode: "F1",
+                            eventTypeId: 524,
+                            eventSubTypeId: 96,
+                            localScore: 2,
+                            visitorScore: 3
+                        },
+                        {
+                            eventUuid: "late-entry",
+                            uuid: "late-player",
+                            actorName: "LATE PLAYER",
+                            dorsal: "10",
+                            teamUuid: "local-team",
+                            eventTypeCode: "IN",
+                            localScore: 2,
+                            visitorScore: 3
+                        }
+                    ]
+                }
+            },
+            capturedAt
+        }
+    });
+
+    const initialPlayers = renderedScores[0].slice(4);
+    assert.equal(initialPlayers[0].length, 3);
+    assert.equal(initialPlayers[1].length, 2);
+    assert.equal(initialPlayers[0].map(player => player.name).sort().join("|"), "LATE PLAYER|LOCAL BENCH|LOCAL PLAYER");
+    assert.equal(initialPlayers[0].find(player => player.uuid === "local-player").fouls, 1);
+    assert.equal(initialPlayers[0].find(player => player.uuid === "late-player").name, "LATE PLAYER");
+    assert.ok(foulDiagnostics.some(message =>
+        message.includes("1 eventos personales P/P1/P2 únicos; 1 duplicados ignorados")
+    ));
+
+    listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            type: "STREAM_EVENT",
+            receivedAt: new Date(Date.parse(capturedAt) + 1000).toISOString(),
+            data: JSON.stringify({
+                teams: [
+                    {
+                        name: "Local",
+                        periods: [{ score: 3 }],
+                        players: [{ uuid: "local-player", name: "LOCAL PLAYER", dorsal: "7", accumulated: { pts: 3, fc: 1 } }]
+                    },
+                    { name: "Visitante", periods: [{ score: 3 }], players: [] }
+                ]
+            })
+        }
+    });
+
+    const updatedPlayers = renderedScores[1].slice(4);
+    assert.equal(updatedPlayers[0].length, 3);
+    assert.equal(updatedPlayers[1].length, 2);
+    assert.ok(updatedPlayers[0].some(player => player.uuid === "local-bench"));
+    assert.ok(updatedPlayers[0].some(player => player.uuid === "late-player"));
+    assert.equal(updatedPlayers[0].find(player => player.uuid === "local-player").points, 3);
+    assert.ok(updatedPlayers[1].some(player => player.uuid === "visitor-bench"));
+
+    listeners.get("message")({
+        source: window,
+        origin: window.location.origin,
+        data: {
+            channel: "__matchonline_federation_capture__",
+            type: "PAYLOADS",
+            requestStartedAt: new Date(Date.parse(capturedAt) + 2000).toISOString(),
+            capturedAt: new Date(Date.parse(capturedAt) + 2100).toISOString(),
+            payloads: {
+                statsPayload: {
+                    header: {
+                        localTeam: { uuid: "local-team", name: "Local" },
+                        visitorTeam: { uuid: "visitor-team", name: "Visitante" },
+                        score: { local: 3, visitor: 3 }
+                    },
+                    boxscore: [{
+                        period: 0,
+                        local: {
+                            players: [{
+                                uuid: "local-player",
+                                name: "LOCAL PLAYER",
+                                dorsal: "7",
+                                accumulated: { pts: 3, fc: 5 }
+                            }]
+                        },
+                        visitor: { players: [] }
+                    }]
+                },
+                pbpPayload: { playByPlay: [] }
+            }
+        }
+    });
+
+    const sourcePlayers = renderedScores[2].slice(4);
+    assert.equal(sourcePlayers[0].find(player => player.uuid === "local-player").fouls, 5);
+    assert.ok(foulDiagnostics.some(message =>
+        message.includes("0 jugadores PBP y 1 del boxscore con 4+ faltas")
+    ));
+});
+
 test("applies a parsed SSE score without a teams array and rejects an older replay", async () => {
     const listeners = new Map();
     const sentMessages = [];

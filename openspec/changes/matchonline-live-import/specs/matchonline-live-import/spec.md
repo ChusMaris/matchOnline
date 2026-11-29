@@ -40,6 +40,7 @@ The extension SHALL load its page hook as a Firefox `MAIN`-world content script 
 The score parser SHALL accept score pairs in the event body, nested/double-encoded score objects, and period-based team scores even when the event does not include a complete `teams` array. If it cannot recognize the event score, the extension SHALL expose a diagnostic containing structural keys/types only and SHALL NOT log payload values.
 When the first available complete page snapshot was captured before a newer trusted SSE score, the extension SHALL still submit that complete snapshot to initialize the live import, while replacing any regressed score fields with the latest observed score. It SHALL then process the queued score-only updates after the full snapshot succeeds.
 For SSE and complete snapshots, the player grid SHALL map player name, dorsal, points and personal fouls from the source payload. It SHALL support accumulated boxscore fields (`accumulated.pts`, `accumulated.fc`) and the page's alternative SSE data fields, without replacing available values with generic names or zeroes.
+The player grid SHALL form its roster from all boxscore periods rather than selecting a single period, supplement UUID-backed players with named play-by-play actors from the matching team, and retain previously captured players when a later SSE update contains only a partial or empty player list. For the federation play-by-play format, `F1` (`eventTypeId` 524, `eventSubTypeId` 96) SHALL represent a missed free throw and SHALL NOT increment personal fouls. Personal-foul events SHALL be counted from `P`, `P1`, and `P2` (respectively `531/159`, `531/160`, and `531/161`); duplicate records with the same event UUID SHALL count once. Count-only diagnostics SHALL distinguish boxscore foul counts from unique play-by-play personal-foul counts without exposing player names or individual values.
 
 #### Scenario: Submit a new snapshot
 - **WHEN** an active direct match receives a new complete snapshot
@@ -104,6 +105,20 @@ For SSE and complete snapshots, the player grid SHALL map player name, dorsal, p
 #### Scenario: Render player statistics from a nested SSE payload
 - **WHEN** a matching SSE event wraps its teams and player statistics in nested JSON objects or encoded JSON strings
 - **THEN** the extension finds the teams and displays the player names, points, and fouls from that event
+
+#### Scenario: Resolve boxscore players that only contain UUIDs
+- **WHEN** a complete boxscore lists players by UUID and the play-by-play contains matching UUID and actor-name pairs
+- **THEN** the extension joins those records and displays the actor names for the corresponding players
+- **AND** derives player points from score changes and personal fouls from `P`, `P1`, and `P2` events in the play-by-play
+
+#### Scenario: Preserve the roster across periods and sparse updates
+- **WHEN** the first boxscore period is empty, the remaining periods contain players, or an SSE update contains only some players
+- **THEN** the grid shows the union of players found across boxscore periods and matching named play-by-play actors, and keeps previously known players that are absent from the sparse update
+
+#### Scenario: Distinguish missed free throws from personal fouls
+- **WHEN** the play-by-play contains `F1` missed-free-throw events and `P`, `P1`, or `P2` personal-foul events
+- **THEN** only the personal-foul event codes increment the player's foul total, with duplicate event UUIDs counted once
+- **AND** diagnostics report aggregate personal-foul counts by source without player names or individual values
 
 #### Scenario: Diagnose an unrecognized SSE score safely
 - **WHEN** a matching SSE event cannot be parsed as a score

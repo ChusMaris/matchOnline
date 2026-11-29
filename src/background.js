@@ -229,6 +229,29 @@ const processSnapshots = async liveMatchId => {
                 const response = outcome.response;
                 const result = await readApiJson(response);
                 if (!response.ok || result?.ok !== true) {
+                    const staleResponseCode = response.status === 409
+                        ? result?.code
+                        : null;
+                    if (staleResponseCode === "stale_live_snapshot" || staleResponseCode === "stale_live_score") {
+                        if (!isScoreUpdate && staleResponseCode === "stale_live_snapshot") {
+                            initializedMatches.add(liveMatchId);
+                        }
+                        const latest = await getSettings(snapshot.storageKey);
+                        if (latest?.sessionId === snapshot.sessionId) {
+                            const staleMessage = staleResponseCode === "stale_live_snapshot"
+                                ? "La API ignoró un snapshot antiguo; conserva el marcador más reciente."
+                                : "La API ignoró una actualización de marcador antigua.";
+                            await updateSettings(snapshot.storageKey, {
+                                status: latest.active ? "active" : "inactive",
+                                error: null,
+                                activityLog: activityLogWith(latest, staleMessage)
+                            });
+                        }
+                        console.info(
+                            `[MATCHONLINE_SYNC] API stale payload ignored: match=${liveMatchId} code=${staleResponseCode}`
+                        );
+                        continue;
+                    }
                     throw new Error(result?.error || `La API respondió ${response.status}.`);
                 }
 

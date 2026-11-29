@@ -11,7 +11,10 @@ let lastOriginalMarker = null;
 let lastScoreboardData = null;
 let lastDomScoreSubmittedSignature = null;
 let lastBoxscoreStructureSignature = null;
+let lastFoulDiagnosticSignature = null;
 let captureActivityQueue = Promise.resolve();
+const playerMetadataByUuid = new Map();
+const playerStatsByUuid = new Map();
 
 function extractMatchId() {
     const match = window.location.pathname.match(/\/(?:estadistica\/)?directe\/(\d+)(?:\/|$)/);
@@ -209,16 +212,285 @@ function scorePairFromHeader(header) {
         : null;
 }
 
-function mapScoreboardPlayer(player) {
-    const accumulated = player?.accumulated ?? {};
-    const data = player?.data ?? {};
-    const stats = player?.stats ?? {};
+function firstPlayerText(...values) {
+    for (const value of values) {
+        if (typeof value === "string" && value.trim()) return value.trim();
+        if (typeof value === "number" && Number.isFinite(value)) return String(value);
+    }
+    return "";
+}
+
+function firstNumericValue(...values) {
+    for (const value of values) {
+        if (typeof value !== "number" && typeof value !== "string") continue;
+        if (typeof value === "string" && value.trim() === "") continue;
+        const numeric = Number(value);
+        if (Number.isFinite(numeric) && numeric >= 0) return numeric;
+    }
+    return null;
+}
+
+function playerPointsFromPayload(player) {
+    return firstNumericValue(
+        player?.accumulated?.pts,
+        player?.data?.score,
+        player?.stats?.points,
+        player?.points,
+        player?.score
+    );
+}
+
+function playerFoulsFromPayload(player) {
+    return firstNumericValue(
+        player?.accumulated?.fc,
+        player?.data?.personal,
+        player?.stats?.fouls,
+        player?.fouls,
+        player?.personalFouls
+    );
+}
+
+function hasNumericPlayerStats(player) {
+    return playerPointsFromPayload(player) !== null
+        || playerFoulsFromPayload(player) !== null
+        || [
+            player?.accumulated?.t2m,
+            player?.accumulated?.t2a,
+            player?.accumulated?.t3m,
+            player?.accumulated?.t3a,
+            player?.accumulated?.ftm,
+            player?.accumulated?.fta,
+            player?.accumulated?.fgm,
+            player?.accumulated?.fga,
+            player?.computed?.seconds
+        ].some(value => firstNumericValue(value) !== null);
+}
+
+const PERSONAL_FOUL_EVENT_TYPES = new Map([
+    ["P", { eventTypeId: 531, eventSubTypeId: 159 }],
+    ["P1", { eventTypeId: 531, eventSubTypeId: 160 }],
+    ["P2", { eventTypeId: 531, eventSubTypeId: 161 }]
+]);
+
+function isPersonalFoulEvent(event) {
+    const definition = PERSONAL_FOUL_EVENT_TYPES.get(event?.eventTypeCode);
+    if (!definition) return false;
+
+    return (event?.eventTypeId == null || Number(event.eventTypeId) === definition.eventTypeId)
+        && (event?.eventSubTypeId == null
+            || Number(event.eventSubTypeId) === definition.eventSubTypeId);
+}
+
+function cachePlayerMetadataFromPlayByPlay(statsPayload, pbpPayload) {
+    const playByPlay = Array.isArray(pbpPayload?.playByPlay) ? pbpPayload.playByPlay : [];
+    playerStatsByUuid.clear();
+    const seenEventUuids = new Set();
+    let uniquePersonalFoulEvents = 0;
+    let duplicatePersonalFoulEvents = 0;
+    let previousLocalScore = 0;
+    let previousVisitorScore = 0;
+    const header = statsPayload?.header ?? {};
+    const firstBoxscore = Array.isArray(statsPayload?.boxscore) ? statsPayload.boxscore[0] : null;
+    const localTeamUuid = firstPlayerText(header.localTeam?.uuid, firstBoxscore?.local?.uuid);
+    const visitorTeamUuid = firstPlayerText(header.visitorTeam?.uuid, firstBoxscore?.visitor?.uuid);
+
+    for (const event of playByPlay) {
+        const eventUuid = firstPlayerText(event?.eventUuid, event?.movementUuid, event?.id);
+        if (eventUuid && seenEventUuids.has(eventUuid)) {
+            if (isPersonalFoulEvent(event)) duplicatePersonalFoulEvents += 1;
+            continue;
+        }
+        if (eventUuid) seenEventUuids.add(eventUuid);
+        const isPersonalFoul = isPersonalFoulEvent(event);
+        if (isPersonalFoul) uniquePersonalFoulEvents += 1;
+
+        const uuid = firstPlayerText(event?.uuid, event?.playerUuid, event?.player?.uuid);
+        const name = firstPlayerText(event?.actorName, event?.playerName, event?.player?.name);
+        if (uuid && name) {
+            const previous = playerMetadataByUuid.get(uuid) ?? {};
+            const dorsal = firstPlayerText(event?.dorsal, event?.player?.dorsal, previous.dorsal);
+            playerMetadataByUuid.set(uuid, { name, dorsal });
+        }
+
+        const localScore = numericScore(event?.localScore);
+        const visitorScore = numericScore(event?.visitorScore);
+        const localPoints = localScore === null ? 0 : Math.max(0, localScore - previousLocalScore);
+        const visitorPoints = visitorScore === null ? 0 : Math.max(0, visitorScore - previousVisitorScore);
+        if (uuid) {
+            const eventTeamUuid = firstPlayerText(event?.teamUuid, event?.team?.uuid);
+            const isLocal = eventTeamUuid && localTeamUuid
+                ? eventTeamUuid === localTeamUuid
+                : localPoints > 0 && visitorPoints === 0;
+            const isVisitor = eventTeamUuid && visitorTeamUuid
+                ? eventTeamUuid === visitorTeamUuid
+                : visitorPoints > 0 && localPoints === 0;
+            const points = isLocal ? localPoints : isVisitor ? visitorPoints : 0;
+            const fouls = isPersonalFoul ? 1 : 0;
+
+            if (points > 0 || fouls > 0) {
+                const current = playerStatsByUuid.get(uuid) ?? { points: 0, fouls: 0 };
+                playerStatsByUuid.set(uuid, {
+                    points: current.points + points,
+                    fouls: current.fouls + fouls
+                });
+            }
+        }
+
+        if (localScore !== null && visitorScore !== null) {
+            previousLocalScore = localScore;
+            previousVisitorScore = visitorScore;
+        }
+    }
+
     return {
-        dorsal: player?.dorsal ?? player?.number ?? player?.player?.dorsal ?? "",
-        name: player?.name ?? player?.playerName ?? player?.fullName ?? player?.player?.name ?? "Desconocido",
-        points: accumulated.pts ?? data.score ?? stats.points ?? player?.points ?? player?.score ?? 0,
-        fouls: accumulated.fc ?? data.personal ?? stats.fouls ?? player?.fouls ?? player?.personalFouls ?? 0
+        uniquePersonalFoulEvents,
+        duplicatePersonalFoulEvents,
+        playersWithFourOrMoreDerivedFouls: [...playerStatsByUuid.values()]
+            .filter(stat => stat.fouls >= 4).length
     };
+}
+
+function mapScoreboardPlayer(player, previousPlayer = null) {
+    const sourceUuid = firstPlayerText(player?.uuid, player?.playerUuid, player?.player?.uuid);
+    const uuid = sourceUuid || previousPlayer?.uuid || "";
+    const metadata = uuid ? playerMetadataByUuid.get(uuid) ?? {} : {};
+    const derivedStats = uuid ? playerStatsByUuid.get(uuid) ?? {} : {};
+    const name = firstPlayerText(
+        player?.name,
+        player?.playerName,
+        player?.fullName,
+        player?.player?.name,
+        metadata.name,
+        previousPlayer?.name
+    );
+    const dorsal = firstPlayerText(
+        player?.dorsal,
+        player?.number,
+        player?.player?.dorsal,
+        metadata.dorsal,
+        previousPlayer?.dorsal
+    );
+    if (uuid && name) playerMetadataByUuid.set(uuid, { name, dorsal });
+
+    return {
+        ...(uuid ? { uuid } : {}),
+        dorsal,
+        name: name || "Desconocido",
+        points: playerPointsFromPayload(player) ?? derivedStats.points ?? previousPlayer?.points ?? 0,
+        fouls: playerFoulsFromPayload(player) ?? derivedStats.fouls ?? previousPlayer?.fouls ?? 0
+    };
+}
+
+function rosterPlayerKey(player, fallbackKey) {
+    const uuid = firstPlayerText(player?.uuid, player?.playerUuid, player?.player?.uuid);
+    if (uuid) return `uuid:${uuid}`;
+    const dorsal = firstPlayerText(player?.dorsal, player?.number, player?.player?.dorsal);
+    if (dorsal) return `dorsal:${dorsal}`;
+    const name = firstPlayerText(player?.name, player?.playerName, player?.fullName, player?.player?.name);
+    return name ? `name:${name.toLocaleLowerCase()}` : fallbackKey;
+}
+
+function collectBoxscorePlayers(boxscore, side) {
+    const playersByKey = new Map();
+    for (const [periodIndex, entry] of boxscore.entries()) {
+        const roster = entry?.[side]?.players;
+        if (!Array.isArray(roster)) continue;
+
+        for (const [playerIndex, player] of roster.entries()) {
+            const key = rosterPlayerKey(player, `period:${periodIndex}:player:${playerIndex}`);
+            const current = playersByKey.get(key) ?? {
+                periodZero: null,
+                latest: null,
+                latestWithStats: null
+            };
+            if (Number(entry?.period) === 0) current.periodZero = player;
+            current.latest = player;
+            if (hasNumericPlayerStats(player)) current.latestWithStats = player;
+            playersByKey.set(key, current);
+        }
+    }
+
+    return [...playersByKey.values()].map(record =>
+        record.periodZero && hasNumericPlayerStats(record.periodZero)
+            ? record.periodZero
+            : record.latestWithStats ?? record.periodZero ?? record.latest
+    );
+}
+
+function getTeamUuid(statsPayload, side) {
+    const headerUuid = statsPayload?.header?.[`${side}Team`]?.uuid;
+    if (headerUuid) return firstPlayerText(headerUuid);
+    for (const entry of statsPayload?.boxscore ?? []) {
+        const uuid = firstPlayerText(entry?.[side]?.uuid);
+        if (uuid) return uuid;
+    }
+    return "";
+}
+
+function collectPlayByPlayPlayers(pbpPayload, teamUuid) {
+    if (!teamUuid || !Array.isArray(pbpPayload?.playByPlay)) return [];
+    const playerEventTypes = new Set([
+        "D1",
+        "D2",
+        "D3",
+        "DI2",
+        "F1",
+        "IN",
+        "OUT",
+        ...PERSONAL_FOUL_EVENT_TYPES.keys()
+    ]);
+    const playersByUuid = new Map();
+    for (const event of pbpPayload.playByPlay) {
+        const uuid = firstPlayerText(event?.uuid, event?.playerUuid, event?.player?.uuid);
+        const name = firstPlayerText(event?.actorName, event?.playerName, event?.player?.name);
+        const eventTeamUuid = firstPlayerText(event?.teamUuid, event?.team?.uuid);
+        if (!uuid || !name || eventTeamUuid !== teamUuid || !playerEventTypes.has(event?.eventTypeCode)) continue;
+        playersByUuid.set(uuid, {
+            uuid,
+            name,
+            dorsal: firstPlayerText(event?.dorsal, event?.player?.dorsal)
+        });
+    }
+    return [...playersByUuid.values()];
+}
+
+function findPreviousScoreboardPlayer(players, sourcePlayer) {
+    const uuid = firstPlayerText(sourcePlayer?.uuid, sourcePlayer?.playerUuid, sourcePlayer?.player?.uuid);
+    if (uuid) {
+        const byUuid = players.find(player => player.uuid === uuid);
+        if (byUuid) return byUuid;
+    }
+
+    const dorsal = firstPlayerText(sourcePlayer?.dorsal, sourcePlayer?.number, sourcePlayer?.player?.dorsal);
+    if (dorsal) {
+        const byDorsal = players.find(player => player.dorsal === dorsal);
+        if (byDorsal) return byDorsal;
+    }
+
+    const name = firstPlayerText(sourcePlayer?.name, sourcePlayer?.playerName, sourcePlayer?.fullName, sourcePlayer?.player?.name);
+    return name
+        ? players.find(player => player.name.toLocaleLowerCase() === name.toLocaleLowerCase()) ?? null
+        : null;
+}
+
+function mergeScoreboardPlayers(previousPlayers, sourcePlayers) {
+    const merged = Array.isArray(previousPlayers)
+        ? previousPlayers.map(player => ({ ...player }))
+        : [];
+    if (!Array.isArray(sourcePlayers)) return merged;
+
+    for (const sourcePlayer of sourcePlayers) {
+        const previousIndex = merged.findIndex(player =>
+            findPreviousScoreboardPlayer([player], sourcePlayer) !== null
+        );
+        const player = mapScoreboardPlayer(
+            sourcePlayer,
+            previousIndex >= 0 ? merged[previousIndex] : null
+        );
+        if (previousIndex >= 0) merged[previousIndex] = player;
+        else merged.push(player);
+    }
+    return merged;
 }
 
 function parseScoreSignature(value) {
@@ -247,10 +519,10 @@ function processMatchData(rawJson, receivedAt, sourceUrl, observedScore) {
     const visitName = visitTeam?.name || header?.visitorTeam?.name || lastScoreboardData?.visitName;
 
     const localPlayers = Array.isArray(localTeam?.players)
-        ? localTeam.players.map(mapScoreboardPlayer)
+        ? mergeScoreboardPlayers(lastScoreboardData?.localPlayers, localTeam.players)
         : lastScoreboardData?.localPlayers ?? [];
     const visitPlayers = Array.isArray(visitTeam?.players)
-        ? visitTeam.players.map(mapScoreboardPlayer)
+        ? mergeScoreboardPlayers(lastScoreboardData?.visitPlayers, visitTeam.players)
         : lastScoreboardData?.visitPlayers ?? [];
     const streamSignature = JSON.stringify(teams ?? score);
     const streamChanged = streamSignature !== lastStreamSignature;
@@ -334,7 +606,7 @@ function processMatchData(rawJson, receivedAt, sourceUrl, observedScore) {
     return true;
 }
 
-function renderCapturedScoreboard(statsPayload, requestStartedAt, capturedAt) {
+function renderCapturedScoreboard(statsPayload, requestStartedAt, capturedAt, pbpPayload) {
     const requestStartedAtMs = Date.parse(requestStartedAt ?? "");
     const snapshotIsStale = lastStreamUpdateAt !== null
         && (!Number.isFinite(requestStartedAtMs) || requestStartedAtMs < lastStreamUpdateAt);
@@ -373,20 +645,48 @@ function renderCapturedScoreboard(statsPayload, requestStartedAt, capturedAt) {
         };
     }
 
+    const foulDiagnostics = cachePlayerMetadataFromPlayByPlay(statsPayload, pbpPayload);
     const boxscore = Array.isArray(statsPayload.boxscore) ? statsPayload.boxscore : [];
-    const totals = boxscore.find(entry => Number(entry?.period) === 0) ?? boxscore[boxscore.length - 1];
-    const localPlayers = Array.isArray(totals?.local?.players)
-        ? totals.local.players.map(mapScoreboardPlayer)
-        : [];
-    const visitPlayers = Array.isArray(totals?.visitor?.players)
-        ? totals.visitor.players.map(mapScoreboardPlayer)
-        : [];
+    const localRoster = collectBoxscorePlayers(boxscore, "local");
+    const visitorRoster = collectBoxscorePlayers(boxscore, "visitor");
+    const localTeamUuid = getTeamUuid(statsPayload, "local");
+    const visitorTeamUuid = getTeamUuid(statsPayload, "visitor");
+    const localPlayers = mergeScoreboardPlayers(
+        lastScoreboardData?.localPlayers,
+        [...localRoster, ...collectPlayByPlayPlayers(pbpPayload, localTeamUuid)]
+    );
+    const visitPlayers = mergeScoreboardPlayers(
+        lastScoreboardData?.visitPlayers,
+        [...visitorRoster, ...collectPlayByPlayPlayers(pbpPayload, visitorTeamUuid)]
+    );
     lastScoreboardData = {
         localName: localTeam.name,
         localPlayers,
         visitName: visitTeam.name,
         visitPlayers
     };
+
+    const boxscorePlayersWithFourOrMoreFouls = [...localRoster, ...visitorRoster]
+        .filter(player => (playerFoulsFromPayload(player) ?? 0) >= 4).length;
+    const foulDiagnostic = [
+        foulDiagnostics.uniquePersonalFoulEvents,
+        foulDiagnostics.duplicatePersonalFoulEvents,
+        foulDiagnostics.playersWithFourOrMoreDerivedFouls,
+        boxscorePlayersWithFourOrMoreFouls
+    ].join(":");
+    if (foulDiagnostic !== lastFoulDiagnosticSignature) {
+        lastFoulDiagnosticSignature = foulDiagnostic;
+        if (foulDiagnostics.duplicatePersonalFoulEvents > 0
+            || foulDiagnostics.playersWithFourOrMoreDerivedFouls > 0
+            || boxscorePlayersWithFourOrMoreFouls > 0) {
+            const message = `Diagnóstico de faltas: ${foulDiagnostics.uniquePersonalFoulEvents} eventos personales P/P1/P2 únicos; ${foulDiagnostics.duplicatePersonalFoulEvents} duplicados ignorados; ${foulDiagnostics.playersWithFourOrMoreDerivedFouls} jugadores PBP y ${boxscorePlayersWithFourOrMoreFouls} del boxscore con 4+ faltas.`;
+            console.info(`[MATCHONLINE_STATS] ${message}`);
+            if (importSettings?.active) {
+                void appendCaptureActivity(message, capturedAt)
+                    .catch(error => console.error("No se pudo registrar el diagnóstico de faltas.", error));
+            }
+        }
+    }
 
     injectScoreboard(
         localTeam.name,
@@ -533,7 +833,8 @@ function handleCapturedPayloads(payloads, captureDetails = {}) {
         renderCapturedScoreboard(
             statsPayload,
             captureDetails.requestStartedAt ?? payloads?.requestStartedAt,
-            captureDetails.capturedAt ?? payloads?.capturedAt
+            captureDetails.capturedAt ?? payloads?.capturedAt,
+            pbpPayload
         );
     }
     if (captureDetails.fresh && importSettings?.active) {

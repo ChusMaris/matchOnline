@@ -271,6 +271,61 @@ test("queues SSE score updates behind the first full snapshot for the match", as
     ));
 });
 
+test("ignores stale API responses and continues the live queue without changing the last result", async () => {
+    const requests = [];
+    const tab = { id: 7, url: "https://www.basquetcatala.cat/directe/7070" };
+    const harness = createHarness([tab], (url, init) => new Promise(resolve => {
+        requests.push({ url, body: JSON.parse(init.body), resolve });
+    }));
+    const previousResult = { matchId: "persisted-match", score: "57-59" };
+    const previousSuccess = "2026-11-29T10:00:00.000Z";
+    await harness.setStorage({
+        "liveImport:7:7070": {
+            ...activeState(7, "7070", { categoria: "A" }),
+            lastResult: previousResult,
+            lastSuccessfulAt: previousSuccess,
+            error: "previous transient error"
+        }
+    });
+
+    await harness.sendMessage(scoreMessage("7070", { local: 58, visitor: 59 }, 7), tab);
+    await harness.sendMessage(snapshotMessage("7070", 7), tab);
+    await waitFor(() => requests.length === 1);
+    requests[0].resolve({
+        ok: false,
+        status: 409,
+        json: async () => ({
+            ok: false,
+            code: "stale_live_snapshot",
+            error: "The incoming live snapshot score is lower than the persisted score."
+        })
+    });
+
+    await waitFor(() => requests.length === 2);
+    assert.equal(requests[1].url, "https://scrapertosupabase.onrender.com/api/federation/live-score");
+    requests[1].resolve({
+        ok: false,
+        status: 409,
+        json: async () => ({
+            ok: false,
+            code: "stale_live_score",
+            error: "The incoming live score is lower than the persisted score."
+        })
+    });
+    await waitFor(() => harness.storage["liveImport:7:7070"].activityLog
+        .some(entry => entry.message.includes("actualización de marcador antigua")));
+
+    const state = harness.storage["liveImport:7:7070"];
+    assert.equal(state.status, "active");
+    assert.equal(state.error, null);
+    assert.deepEqual(state.lastResult, previousResult);
+    assert.equal(state.lastSuccessfulAt, previousSuccess);
+    assert.equal(requests.length, 2);
+    assert.ok(state.activityLog.some(entry => entry.message.includes("snapshot antiguo")));
+    assert.ok(harness.traceLogs.some(([message]) => message.includes("code=stale_live_snapshot")));
+    assert.ok(harness.traceLogs.some(([message]) => message.includes("code=stale_live_score")));
+});
+
 test("reports status and content type when the live-score API returns non-JSON", async () => {
     const calls = [];
     const tab = { id: 6, url: "https://www.basquetcatala.cat/directe/6060" };
